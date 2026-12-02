@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 
 // ---------- helpers ----------
 const pad = (n) => String(n).padStart(2, '0')
@@ -245,14 +247,19 @@ function AgentActivity({ specialists = [], pending = false }) {
   )
 }
 
+const replyMarkdownComponents = {
+  table: ({ node, ...props }) => (
+    <div className="chat-table"><table {...props} /></div>
+  ),
+  a: ({ node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+}
+
 function ReplyText({ reply }) {
   return (
     <div className="chat-text">
-      {reply.split(/\n{2,}/).map((block, index) => (
-        <p key={index}>{block.split(/\*\*([^*\n]+)\*\*/).map((text, part) =>
-          part % 2 ? <strong key={part}>{text}</strong> : text,
-        )}</p>
-      ))}
+      <Markdown remarkPlugins={[remarkGfm]} components={replyMarkdownComponents} skipHtml disallowedElements={['img']}>
+        {reply}
+      </Markdown>
     </div>
   )
 }
@@ -412,6 +419,44 @@ function Chat({ token, onLogout, hidden }) {
   )
 }
 
+function Profile({ token, onLogout }) {
+  const [profile, setProfile] = useState(null)
+  const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setError('')
+    api('/profile', { token, signal: controller.signal })
+      .then(setProfile)
+      .catch((err) => {
+        if (controller.signal.aborted) return
+        if (err.status === 401) onLogout()
+        setError(err.message)
+      })
+    return () => controller.abort()
+  }, [token, onLogout, attempt])
+
+  return (
+    <main className="profile-page" aria-labelledby="profile-title">
+      <h2 id="profile-title">Fitness profile</h2>
+      {error ? (
+        <div><p className="err" role="alert">{error}</p><button className="link" onClick={() => setAttempt((count) => count + 1)}>Retry</button></div>
+      ) : !profile ? <p role="status">Loading profile…</p> : (
+        <dl className="profile-fields">
+          <div><dt>Height</dt><dd>{profile.height_cm} cm</dd></div>
+          <div><dt>Weight</dt><dd>{profile.weight_kg} kg</dd></div>
+          <div><dt>BMI</dt><dd>{profile.bmi.toFixed(1)}</dd></div>
+          <div><dt>Daily nutrition goal</dt><dd>{profile.daily_calorie_goal.toLocaleString()} kcal</dd></div>
+          <div><dt>Dietary preferences</dt><dd>{profile.dietary_preferences}</dd></div>
+          <div><dt>Health conditions</dt><dd>{profile.health_conditions}</dd></div>
+          <div><dt>Medical dietary concerns</dt><dd>{profile.medical_dietary_concerns}</dd></div>
+        </dl>
+      )}
+    </main>
+  )
+}
+
 export default function App() {
   const [view, setView] = useState('chat')
   const [token, setToken] = useState(() => {
@@ -445,11 +490,21 @@ export default function App() {
   return (
     <div className="phone-shell" ref={shell}>
       <header className="chat-header">
-        <div className="chat-brand"><span aria-hidden="true">✦</span><h1>{view === 'chat' ? 'Fitness Assistant' : 'Meal log'}</h1></div>
-        <button className="link" onClick={logout}>Sign out</button>
+        <div className="chat-brand"><span aria-hidden="true">✦</span><h1>{view === 'meals' ? 'Meal log' : 'Fitness Assistant'}</h1></div>
+        <details className="profile-menu">
+          <summary aria-label="Account menu"><span className="profile-avatar" aria-hidden="true" /></summary>
+          <div className="profile-menu-items">
+            <button onClick={(event) => {
+              event.currentTarget.closest('details').open = false
+              setView('profile')
+            }}>Profile</button>
+            <button onClick={logout}>Sign out</button>
+          </div>
+        </details>
       </header>
       <Chat token={token} onLogout={logout} hidden={view !== 'chat'} />
       {view === 'meals' && <Day token={token} onLogout={logout} />}
+      {view === 'profile' && <Profile token={token} onLogout={logout} />}
       <nav className="app-nav" aria-label="Main navigation">
         <button onClick={() => setView('chat')} aria-current={view === 'chat' ? 'page' : undefined}>Chat</button>
         <button onClick={() => setView('meals')} aria-current={view === 'meals' ? 'page' : undefined}>Meals</button>

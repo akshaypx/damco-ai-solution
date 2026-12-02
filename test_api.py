@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from google.genai import types
 
 from api.fitness_chat import LEGACY_CONVERSATION, ChatReply, ChatRequest, content, run_chat
+from api.profile import ACCOUNT_PROFILE
 from api.index import Meal, app, make_token, read_token
 
 c = TestClient(app)
@@ -87,6 +88,17 @@ def test_chat_forwards_history_and_can_retry_after_failure():
     assert user == "demo" and request.model_dump(exclude_none=True) == {"message": payload["message"], "history": history}
 
 
+def test_profile_requires_sign_in_and_calculates_bmi():
+    assert c.get("/api/profile").status_code == 401
+    response = c.get("/api/profile", headers=AUTH)
+    assert response.status_code == 200
+    assert response.json() == {
+        "height_cm": 180, "weight_kg": 98, "bmi": 30.2, "daily_calorie_goal": 2600,
+        "dietary_preferences": "Indian cuisine, vegetarian and non-vegetarian",
+        "health_conditions": "None", "medical_dietary_concerns": "None",
+    }
+
+
 def test_chat_routes_both_coaches_and_reads_meal_totals():
     seen = []
 
@@ -95,6 +107,7 @@ def test_chat_routes_both_coaches_and_reads_meal_totals():
         instructions = config.system_instruction
         responses = [part.function_response for part in parts if part.function_response]
         if "You are the fitness and nutrition assistant" in instructions:
+            assert "2600" not in instructions
             seen.extend(part.text for part in parts if part.text)
             if responses:
                 assert {response.name for response in responses} == {"workout_coach", "nutrition_coach"}
@@ -105,6 +118,8 @@ def test_chat_routes_both_coaches_and_reads_meal_totals():
                     for name in ("workout_coach", "nutrition_coach")
                 ])
         elif config.tools:
+            assert "2600" in instructions and "Indian cuisine" in instructions
+            assert "weight_kg" not in instructions
             result = types.Content(role="model", parts=[
                 types.Part.from_function_call(name="get_meal_totals", args={"day": "2026-01-01"})
             ])
@@ -120,7 +135,9 @@ def test_chat_routes_both_coaches_and_reads_meal_totals():
             "message": "Can you make both suggestions simpler?",
             "history": [{"message": "No equipment and vegetarian, please.", "reply": "How much time do you have?"}],
         })
-        answer = asyncio.run(run_chat("demo", request, "gemini-3.5-flash-lite", meal_totals=meal_totals))
+        answer = asyncio.run(run_chat(
+            "demo", request, "gemini-3.5-flash-lite", meal_totals=meal_totals, profile=ACCOUNT_PROFILE,
+        ))
     meal_totals.assert_awaited_once_with("2026-01-01")
     assert answer.model_dump() == {
         "reply": "Try chair squats and a lentil bowl.",

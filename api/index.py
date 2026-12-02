@@ -16,6 +16,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
 from api.fitness_chat import LEGACY_CONVERSATION, ChatRequest, ChatTurn, ChatTurnRequest, run_chat
+from api.profile import ACCOUNT_PROFILE, FitnessProfile
 
 app = FastAPI()
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -192,6 +193,11 @@ async def chat_history(conversation_id: UUID = LEGACY_CONVERSATION, user: str = 
         raise HTTPException(503, "Chat history is temporarily unavailable. Try again.") from None
 
 
+@app.get("/api/profile", response_model=FitnessProfile)
+def profile(user: str = Depends(current_user)):
+    return ACCOUNT_PROFILE
+
+
 class Conversation(BaseModel):
     id: UUID
     title: str
@@ -253,7 +259,7 @@ async def chat(request: ChatTurnRequest, user: str = Depends(current_user)):
 
             answer = await run_chat(
                 user, ChatRequest(message=request.message, history=history, local_day=request.local_day),
-                os.getenv("CHAT_GEMINI_MODEL") or MODEL, meal_totals=get_meal_totals,
+                os.getenv("CHAT_GEMINI_MODEL") or MODEL, meal_totals=get_meal_totals, profile=ACCOUNT_PROFILE,
             )
             await connection.execute(
                 "insert into fitness_chat_turns (user_id, id, conversation_id, message, reply, specialists) "

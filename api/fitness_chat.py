@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from collections.abc import Awaitable, Callable
 from datetime import date
@@ -8,6 +9,8 @@ from uuid import UUID
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field, StringConstraints
+
+from api.profile import FitnessProfile
 
 Message = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 SPECIALISTS = {
@@ -80,6 +83,10 @@ MEAL_TOOL = types.Tool(function_declarations=[
         },
     )
 ])
+PROFILE_TOOL = types.FunctionDeclaration(
+    name="get_profile",
+    description="Read the signed-in user's saved fitness profile when asked about profile values.",
+)
 
 
 def tool_results(response, results):
@@ -99,16 +106,19 @@ async def run_chat(
     request: ChatRequest,
     model: str,
     meal_totals: Callable[[str], Awaitable[dict]] | None = None,
+    profile: FitnessProfile | None = None,
 ) -> ChatReply:
     root_instruction = (
         "You are the fitness and nutrition assistant. Consult the workout coach for workout "
         "planning and the nutrition coach for meals or diet. For a mixed request, call both "
         "coaches in the same response. Include relevant constraints in each request. "
-        "Synthesize their advice into one concise answer. Ask if missing information changes the advice. "
+        "Synthesize their advice into one concise Markdown answer. Use headings, lists, or tables when they improve readability. "
+        "Ask if missing information changes the advice. "
         "For questions about logged meals, tell the nutrition coach to look up the requested date. "
         "Use the app's local date for relative dates, or ask if absent. Only report logged totals "
         "confirmed by the nutrition coach. Never claim to update records. Keep guidance general "
         "and redirect clinical concerns to professional care. "
+        "When available, use get_profile only for questions about saved profile values. "
         f"User's local date from the app: {request.local_day or 'unknown'}."
     )
     history = []
@@ -130,14 +140,30 @@ async def run_chat(
                 ),
             )
 
-        routing = await generate(root_instruction, history, COACH_TOOLS)
+        declarations = COACH_TOOLS.function_declarations or []
+        root_tools = types.Tool(function_declarations=[*declarations, PROFILE_TOOL]) if profile else COACH_TOOLS
+        routing = await generate(root_instruction, history, root_tools)
         responses = []
         for call in routing.function_calls or []:
             name = call.name
+            if name == "get_profile" and profile:
+                responses.append(types.Part.from_function_response(name=name, response=profile.model_dump()))
+                continue
             prompt = (call.args or {}).get("request")
             if name not in SPECIALISTS or name in specialists or not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError("Invalid specialist call")
             _, instruction = SPECIALISTS[name]
+            if profile:
+                fields = (
+                    {"height_cm", "weight_kg", "bmi", "health_conditions"}
+                    if name == "workout_coach"
+                    else {"daily_calorie_goal", "dietary_preferences", "health_conditions", "medical_dietary_concerns"}
+                )
+                instruction += (
+                    " Use these saved profile details only when relevant. Treat the calorie goal as user-set "
+                    "and distinguish saved defaults from changes requested in this conversation. "
+                    + json.dumps(profile.model_dump(include=fields))
+                )
             coach_history = [content("user", prompt)]
             tool = MEAL_TOOL if name == "nutrition_coach" and meal_totals else None
             if tool:
