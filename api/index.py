@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import time
 from datetime import date, datetime
@@ -13,6 +14,8 @@ from google.genai import types
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
+
+from api.fitness_chat import LEGACY_CONVERSATION, ChatRequest, ChatTurn, ChatTurnRequest, run_chat
 
 app = FastAPI()
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -71,7 +74,7 @@ def read_token(tok: str) -> str | None:
 
 def current_user(authorization: str = Header("")) -> str:
     user = read_token(authorization.removeprefix("Bearer "))
-    if not user:
+    if not user or user != os.getenv("APP_USER"):
         raise HTTPException(401, "Sign in required")
     return user
 
@@ -108,6 +111,20 @@ create table if not exists meals (
   confidence real not null
 );
 create index if not exists meals_user_day on meals (user_id, day);
+create table if not exists fitness_chat_turns (
+  user_id text not null,
+  id uuid not null,
+  sequence bigint generated always as identity,
+  message text not null,
+  reply text not null,
+  specialists text[] not null,
+  primary key (user_id, id)
+);
+create index if not exists fitness_chat_user_sequence on fitness_chat_turns (user_id, sequence desc);
+alter table fitness_chat_turns add column if not exists conversation_id uuid not null
+  default '00000000-0000-0000-0000-000000000000';
+create index if not exists fitness_chat_conversation_sequence
+  on fitness_chat_turns (user_id, conversation_id, sequence desc);
 """
 COLS = "id, day, created_at, name, items, calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, confidence"
 _ready = False
@@ -118,7 +135,13 @@ async def db():
     # ponytail: connection per request; add a pool if latency shows up
     c = await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"], row_factory=dict_row, autocommit=True)
     if not _ready:
-        await c.execute(SCHEMA)
+        try:
+            async with c.transaction():
+                await c.execute("select pg_advisory_xact_lock(hashtextextended('fitness_schema', 0))")
+                await c.execute(SCHEMA)
+        except BaseException:
+            await c.close()
+            raise
         _ready = True
     return c
 
@@ -149,6 +172,104 @@ async def delete_meal(user: str, id: UUID) -> bool:
 
 
 # ---- routes ----
+
+
+async def recent_turns(connection, user: str, conversation: UUID, limit: int):
+    cursor = await connection.execute(
+        "select id, message, reply, specialists from fitness_chat_turns "
+        "where user_id = %s and conversation_id = %s order by sequence desc limit %s",
+        (user, conversation, limit),
+    )
+    return list(reversed(await cursor.fetchall()))
+
+
+@app.get("/api/chat", response_model=list[ChatTurn])
+async def chat_history(conversation_id: UUID = LEGACY_CONVERSATION, user: str = Depends(current_user)):
+    try:
+        async with await db() as connection:
+            return await recent_turns(connection, user, conversation_id, 100)
+    except (psycopg.Error, KeyError):
+        raise HTTPException(503, "Chat history is temporarily unavailable. Try again.") from None
+
+
+class Conversation(BaseModel):
+    id: UUID
+    title: str
+
+
+@app.get("/api/conversations", response_model=list[Conversation])
+async def conversations(user: str = Depends(current_user)):
+    try:
+        async with await db() as connection:
+            cursor = await connection.execute(
+                "select conversation_id as id, (array_agg(left(message, 100) order by sequence))[1] as title "
+                "from fitness_chat_turns where user_id = %s group by conversation_id order by max(sequence) desc",
+                (user,),
+            )
+            return await cursor.fetchall()
+    except (psycopg.Error, KeyError):
+        raise HTTPException(503, "Saved conversations are temporarily unavailable. Try again.") from None
+
+
+@app.post("/api/chat", response_model=ChatTurn)
+async def chat(request: ChatTurnRequest, user: str = Depends(current_user)):
+    if not os.getenv("GEMINI_API_KEY"):
+        raise HTTPException(503, "Chat needs a Gemini API key. Set GEMINI_API_KEY on the server.")
+    try:
+        async with await db() as connection, connection.transaction():
+            lock = await connection.execute(
+                "select pg_try_advisory_xact_lock(hashtextextended(%s, 0)) as acquired",
+                ("fitness_chat:" + user,),
+            )
+            if not (await lock.fetchone())["acquired"]:
+                raise HTTPException(409, "A reply is already in progress. Try again shortly.")
+            cursor = await connection.execute(
+                "select id, message, reply, specialists, conversation_id from fitness_chat_turns "
+                "where user_id = %s and id = %s",
+                (user, request.id),
+            )
+            previous = await cursor.fetchone()
+            if previous:
+                if previous["message"] != request.message or previous["conversation_id"] != request.conversation_id:
+                    raise HTTPException(409, "This message ID is already in use.")
+                return previous
+            history = await recent_turns(connection, user, request.conversation_id, 6)
+
+            async def get_meal_totals(day: str) -> dict:
+                """Read estimated calorie and macro totals for a logged day in YYYY-MM-DD format."""
+                try:
+                    meal_day = date.fromisoformat(day)
+                    if day != meal_day.isoformat():
+                        raise ValueError
+                except (TypeError, ValueError):
+                    return {"error": "Specify the date as YYYY-MM-DD."}
+                cursor = await connection.execute(
+                    "select count(*) as meal_count, coalesce(sum(calories), 0) as calories, "
+                    "coalesce(sum(protein_g), 0) as protein_g, coalesce(sum(carbs_g), 0) as carbs_g, "
+                    "coalesce(sum(fat_g), 0) as fat_g from meals where user_id = %s and day = %s",
+                    (user, meal_day),
+                )
+                return {"day": day, **await cursor.fetchone()}
+
+            answer = await run_chat(
+                user, ChatRequest(message=request.message, history=history, local_day=request.local_day),
+                os.getenv("CHAT_GEMINI_MODEL") or MODEL, meal_totals=get_meal_totals,
+            )
+            await connection.execute(
+                "insert into fitness_chat_turns (user_id, id, conversation_id, message, reply, specialists) "
+                "values (%s, %s, %s, %s, %s, %s)",
+                (user, request.id, request.conversation_id, request.message, answer.reply, answer.specialists),
+            )
+            return ChatTurn(id=request.id, message=request.message, **answer.model_dump())
+    except HTTPException:
+        raise
+    except (psycopg.Error, KeyError):
+        raise HTTPException(503, "Chat storage is temporarily unavailable. Try again.") from None
+    except TimeoutError:
+        raise HTTPException(504, "The assistant took too long. Try sending your message again.") from None
+    except Exception as error:
+        logging.getLogger(__name__).warning("Chat turn failed (%s)", type(error).__name__)
+        raise HTTPException(502, "The assistant couldn’t respond. Try sending your message again.") from None
 
 
 @app.get("/api/meals", response_model=list[SavedMeal])

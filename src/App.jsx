@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 // ---------- helpers ----------
 const pad = (n) => String(n).padStart(2, '0')
@@ -19,10 +19,10 @@ async function shrink(file, max = 1024) {
 }
 
 async function api(path, { token, ...opts } = {}) {
-  const r = await fetch('/api' + path, { ...opts, headers: { Authorization: `Bearer ${token}` } })
+  const r = await fetch('/api' + path, { ...opts, headers: { ...opts.headers, Authorization: `Bearer ${token}` } })
   if (r.status === 204) return null
   const body = await r.json().catch(() => ({}))
-  if (!r.ok) throw Object.assign(new Error(body.detail || r.statusText), { status: r.status })
+  if (!r.ok) throw Object.assign(new Error(typeof body.detail === 'string' ? body.detail : r.statusText), { status: r.status })
   return body
 }
 
@@ -55,8 +55,8 @@ function Login({ onToken }) {
   return (
     <main className="login">
       <form onSubmit={submit}>
-        <h1>Calorie Tracker</h1>
-        <p>Sign in to see your meals.</p>
+        <h1>Fitness Assistant</h1>
+        <p>Sign in to chat and see your meals.</p>
         <label>Username<input name="username" autoComplete="username" required autoFocus /></label>
         <label>Password<input name="password" type="password" autoComplete="current-password" required /></label>
         {err && <p className="err" role="alert">{err}</p>}
@@ -159,7 +159,7 @@ function Day({ token, onLogout }) {
   const sub = parse(day).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })
 
   return (
-    <div className="app">
+    <main className="app">
       <header className="bar">
         <button className="step" onClick={() => setDay(shift(day, -1))} aria-label="Previous day">‹</button>
         <label className="date">
@@ -169,7 +169,6 @@ function Day({ token, onLogout }) {
             onChange={(e) => e.target.value && setDay(e.target.value)} />
         </label>
         <button className="step" onClick={() => setDay(shift(day, 1))} disabled={day >= today} aria-label="Next day">›</button>
-        <button className="link" onClick={onLogout}>Sign out</button>
       </header>
 
       <div className="grid">
@@ -211,20 +210,250 @@ function Day({ token, onLogout }) {
         {busy ? 'Analyzing photo…' : 'Snap a meal'}
         <input type="file" accept="image/*" capture="environment" onChange={onPick} disabled={busy} hidden />
       </label>
+    </main>
+  )
+}
+
+const PROMPTS = [
+  'Plan a 20-minute workout with no equipment and suggest a vegetarian dinner.',
+  'Help me start strength training twice a week with dumbbells.',
+]
+const COACHES = { workout_coach: 'Workout coach', nutrition_coach: 'Nutrition coach' }
+
+function AgentActivity({ specialists = [], pending = false }) {
+  return (
+    <div className="agent-activity" role="group" aria-label="Agent activity">
+      <span className="agent-label">Agent activity</span>
+      <ol className="agent-flow">
+        <li><span className="agent-node">Fitness Assistant</span></li>
+        {specialists.length > 0 && (
+          <li>
+            <span className="agent-arrow" aria-hidden="true">→</span>
+            <ul className="agent-coaches" aria-label="Consulted coaches">
+              {specialists.map((name) => <li className="agent-node" key={name}>{COACHES[name] ?? name}</li>)}
+            </ul>
+          </li>
+        )}
+        <li>
+          <span className="agent-arrow" aria-hidden="true">→</span>
+          <span className="agent-node agent-result">
+            {pending ? 'Working on reply…' : specialists.length ? 'Combined reply' : 'Direct reply'}
+          </span>
+        </li>
+      </ol>
     </div>
   )
 }
 
-// ---------- root ----------
+function ReplyText({ reply }) {
+  return (
+    <div className="chat-text">
+      {reply.split(/\n{2,}/).map((block, index) => (
+        <p key={index}>{block.split(/\*\*([^*\n]+)\*\*/).map((text, part) =>
+          part % 2 ? <strong key={part}>{text}</strong> : text,
+        )}</p>
+      ))}
+    </div>
+  )
+}
+
+function SavedConversations({ token, onLogout, onSelect }) {
+  const [items, setItems] = useState(null)
+  const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setError('')
+    api('/conversations', { token, signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setItems(result) })
+      .catch((err) => {
+        if (controller.signal.aborted) return
+        if (err.status === 401) onLogout()
+        setError(err.message)
+      })
+    return () => controller.abort()
+  }, [token, onLogout, retry])
+
+  return (
+    <section className="chat-thread" aria-labelledby="saved-conversations">
+      <h2 id="saved-conversations">Saved conversations</h2>
+      {error ? (
+        <div><p className="err" role="alert">{error}</p><button className="link" onClick={() => setRetry((count) => count + 1)}>Retry</button></div>
+      ) : !items ? <p role="status">Loading conversations…</p> : !items.length ? <p>No saved conversations yet.</p> : (
+        <ul className="conversation-list">
+          {items.map(({ id, title }) => (
+            <li key={id}><button onClick={() => onSelect(id)}>{title}<span aria-hidden="true">›</span></button></li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function Chat({ token, onLogout, hidden }) {
+  const [showSaved, setShowSaved] = useState(false)
+  const [selected, setSelected] = useState(null)
+  const [history, setHistory] = useState([])
+  const [draft, setDraft] = useState('')
+  const [pending, setPending] = useState('')
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [historyError, setHistoryError] = useState('')
+  const [reload, setReload] = useState(0)
+  const thread = useRef(null)
+  const retry = useRef(null)
+  const activeConversation = useRef(null)
+
+  useEffect(() => {
+    if (!selected) return
+    const controller = new AbortController()
+    setLoading(true)
+    setHistoryError('')
+    api(`/chat?conversation_id=${selected}`, { token, signal: controller.signal })
+      .then((turns) => { if (!controller.signal.aborted) setHistory(turns) })
+      .catch((err) => {
+        if (controller.signal.aborted) return
+        if (err.status === 401) onLogout()
+        setHistoryError(err.message)
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [token, onLogout, reload, selected])
+
+  useEffect(() => {
+    if (!hidden && thread.current) thread.current.scrollTop = thread.current.scrollHeight
+  }, [hidden, history, pending, showSaved])
+
+  function openConversation(id = null) {
+    if (pending) return
+    setHistory([])
+    setDraft('')
+    setError('')
+    setHistoryError('')
+    setLoading(Boolean(id))
+    if (id && id === selected) setReload((count) => count + 1)
+    setSelected(id)
+    activeConversation.current = id
+    retry.current = null
+    setShowSaved(false)
+  }
+
+  async function send(message) {
+    message = message.trim()
+    if (!message || pending || loading || historyError) return
+    const id = retry.current?.message === message ? retry.current.id : crypto.randomUUID()
+    const conversationId = activeConversation.current ?? retry.current?.conversationId ?? crypto.randomUUID()
+    retry.current = { message, id, conversationId }
+    setPending(message)
+    setDraft('')
+    setError('')
+    try {
+      const result = await api('/chat', {
+        token,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, message, conversation_id: conversationId, local_day: ymd(new Date()) }),
+      })
+      activeConversation.current = conversationId
+      setHistory((previous) => [...previous.filter((turn) => turn.id !== result.id), result])
+      retry.current = null
+    } catch (err) {
+      if (err.status === 401) onLogout()
+      setError(err.message)
+      setDraft(message)
+    } finally {
+      setPending('')
+    }
+  }
+
+  return (
+    <main className="chat" hidden={hidden}>
+      <div className="conversation-actions">
+        <button onClick={() => openConversation()} disabled={Boolean(pending)}>＋ New chat</button>
+        <button onClick={() => setShowSaved((shown) => !shown)} aria-pressed={showSaved} disabled={Boolean(pending)}>Conversations</button>
+      </div>
+      {showSaved ? <SavedConversations token={token} onLogout={onLogout} onSelect={openConversation} /> : <>
+        <section ref={thread} className="chat-thread" aria-label="Conversation" role="log" tabIndex={0}>
+          {loading && <p role="status">Loading conversation…</p>}
+          {historyError && (
+            <div>
+              <p className="err" role="alert">{historyError}</p>
+              <button className="link" onClick={() => setReload((count) => count + 1)}>Retry loading conversation</button>
+            </div>
+          )}
+          {!loading && !historyError && !history.length && !pending && (
+            <div className="chat-start">
+              <h2>What are you working on?</h2>
+              {PROMPTS.map((prompt) => <button key={prompt} onClick={() => send(prompt)}>{prompt}</button>)}
+            </div>
+          )}
+          {history.map(({ id, message, reply, specialists }) => (
+            <div className="chat-turn" key={id}>
+              <p className="chat-user">{message}</p>
+              <div className="chat-reply">
+                <AgentActivity specialists={specialists} />
+                <ReplyText reply={reply} />
+              </div>
+            </div>
+          ))}
+          {pending && <div className="chat-turn"><p className="chat-user">{pending}</p><div className="chat-reply"><AgentActivity pending /></div></div>}
+        </section>
+        <form className="chat-form" onSubmit={(event) => { event.preventDefault(); send(draft) }}>
+          {error && <p className="err" role="alert">{error}</p>}
+          <div>
+            <textarea aria-label="Your message" placeholder="Message the assistant…" rows={1} maxLength={2000} value={draft} disabled={loading || Boolean(historyError)} readOnly={Boolean(pending)}
+              onChange={(event) => setDraft(event.target.value)} />
+            <button className="primary" disabled={!draft.trim() || loading || Boolean(pending) || Boolean(historyError)}>Send</button>
+          </div>
+        </form>
+      </>}
+    </main>
+  )
+}
+
 export default function App() {
+  const [view, setView] = useState('chat')
   const [token, setToken] = useState(() => {
     try { return localStorage.getItem('token') } catch { return null }
   })
   const set = useCallback((t) => {
     try { t ? localStorage.setItem('token', t) : localStorage.removeItem('token') } catch {}
+    setView('chat')
     setToken(t)
   }, [])
   const logout = useCallback(() => set(null), [set])
+  const shell = useRef(null)
 
-  return token ? <Day token={token} onLogout={logout} /> : <Login onToken={set} />
+  useEffect(() => {
+    const viewport = window.visualViewport
+    const layout = shell.current
+    if (!viewport || !layout) return
+    function resize() {
+      if (viewport.scale === 1) {
+        layout.style.setProperty('--app-height', `${viewport.height}px`)
+      } else {
+        layout.style.removeProperty('--app-height')
+      }
+    }
+    resize()
+    viewport.addEventListener('resize', resize)
+    return () => viewport.removeEventListener('resize', resize)
+  }, [token])
+
+  if (!token) return <Login onToken={set} />
+  return (
+    <div className="phone-shell" ref={shell}>
+      <header className="chat-header">
+        <div className="chat-brand"><span aria-hidden="true">✦</span><h1>{view === 'chat' ? 'Fitness Assistant' : 'Meal log'}</h1></div>
+        <button className="link" onClick={logout}>Sign out</button>
+      </header>
+      <Chat token={token} onLogout={logout} hidden={view !== 'chat'} />
+      {view === 'meals' && <Day token={token} onLogout={logout} />}
+      <nav className="app-nav" aria-label="Main navigation">
+        <button onClick={() => setView('chat')} aria-current={view === 'chat' ? 'page' : undefined}>Chat</button>
+        <button onClick={() => setView('meals')} aria-current={view === 'meals' ? 'page' : undefined}>Meals</button>
+      </nav>
+    </div>
+  )
 }

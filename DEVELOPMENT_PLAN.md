@@ -2,6 +2,10 @@
 
 Ship a demo-ready chat in the existing React PWA. Keep the daily meal log accessible and connect it to the same conversation as workouts, nutrition, recovery, and supplements. Follow the [constitution](CONSTITUTION.md) and the [MVP specification](specs/fitness-chat-mvp.md).
 
+## First demo
+
+Start with the account configured by `APP_USER` and `APP_PASSWORD`. Set `AUTH_SECRET`, `GEMINI_API_KEY`, and `DATABASE_URL` in `.env`. Start `npm run api` and `npm run dev` after installing the baseline dependencies. Sign in and select the workout and vegetarian dinner prompt. Open **Agent activity** on the reply to see the completed specialist calls. Reload and ask a follow-up to check persisted context.
+
 ## Daily delivery plan
 
 | Day | Work | Exit check |

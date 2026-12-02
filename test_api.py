@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from datetime import date, datetime
@@ -10,7 +11,11 @@ os.environ.setdefault("APP_USER", "demo")
 os.environ.setdefault("APP_PASSWORD", "pw")
 
 from fastapi.testclient import TestClient
+from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
 
+from api.fitness_chat import LEGACY_CONVERSATION, ChatReply, ChatRequest, content, run_chat
 from api.index import Meal, app, make_token, read_token
 
 c = TestClient(app)
@@ -44,6 +49,78 @@ def test_token_checks():
     assert read_token(tok[:-1] + ("0" if tok[-1] != "0" else "1")) is None  # tampered
     with patch("api.index.time.time", return_value=time.time() + 31 * 86400):
         assert read_token(tok) is None  # expired
+
+
+def test_chat_requires_the_configured_account():
+    with patch("api.index.run_chat", new_callable=AsyncMock) as run:
+        assert c.post("/api/chat", json={"message": "Plan a workout"}).status_code == 401
+        other = {"Authorization": "Bearer " + make_token("other")}
+        assert c.post("/api/chat", json={"message": "Plan a workout"}, headers=other).status_code == 401
+        run.assert_not_awaited()
+
+
+def test_chat_forwards_history_and_can_retry_after_failure():
+    payload = {"id": str(uuid4()), "message": "Can you adapt both suggestions?"}
+    history = [{"message": "Suggest a workout and dinner", "reply": "Try squats and lentils."}]
+    answer = ChatReply(reply="Try chair squats and chickpeas.", specialists=["workout_coach", "nutrition_coach"])
+    stored = {**payload, **answer.model_dump()}
+    connection = MagicMock()
+    connection.__aenter__.return_value = connection
+    lock = MagicMock(fetchone=AsyncMock(return_value={"acquired": True}))
+    empty = MagicMock(fetchone=AsyncMock(return_value=None))
+    duplicate = MagicMock(fetchone=AsyncMock(return_value={**stored, "conversation_id": LEGACY_CONVERSATION}))
+    connection.execute = AsyncMock(side_effect=[lock, empty, lock, empty, None, lock, duplicate])
+    with (
+        patch("api.index.run_chat", new_callable=AsyncMock) as run,
+        patch("api.index.db", AsyncMock(return_value=connection)),
+        patch("api.index.recent_turns", AsyncMock(side_effect=[history, history, [stored]])),
+    ):
+        run.side_effect = [RuntimeError("private provider details"), answer]
+        failed = c.post("/api/chat", json=payload, headers=AUTH)
+        response = c.post("/api/chat", json=payload, headers=AUTH)
+        replay = c.post("/api/chat", json=payload, headers=AUTH)
+        restored = c.get("/api/chat", headers=AUTH)
+    assert failed.status_code == 502 and "private provider details" not in failed.text
+    assert response.status_code == replay.status_code == restored.status_code == 200
+    assert response.json() == replay.json() == stored
+    assert restored.json() == [stored]
+    assert run.await_count == 2
+    user, request, _ = run.await_args.args
+    assert user == "demo" and request.model_dump(exclude_none=True) == {"message": payload["message"], "history": history}
+
+
+def test_adk_chat_consults_both_specialists_and_sees_previous_exchange():
+    seen = []
+
+    async def fake_model(self, request, stream=False):
+        parts = [part for item in request.contents for part in item.parts or []]
+        instructions = request.config.system_instruction
+        if "You are the fitness and nutrition assistant" in instructions:
+            seen.extend(part.text for part in parts if part.text)
+            responses = [part.function_response for part in parts if part.function_response]
+            if responses:
+                assert {response.name for response in responses} == {"workout_coach", "nutrition_coach"}
+                yield LlmResponse(content=content("model", "Try chair squats and a lentil bowl."))
+            else:
+                yield LlmResponse(content=types.Content(role="model", parts=[
+                    types.Part.from_function_call(name=name, args={"request": "Adapt both ideas."})
+                    for name in ("workout_coach", "nutrition_coach")
+                ]))
+        else:
+            yield LlmResponse(content=content("model", "A coach suggestion."))
+
+    with patch.object(Gemini, "generate_content_async", fake_model):
+        request = ChatRequest.model_validate({
+            "message": "Can you make both suggestions simpler?",
+            "history": [{"message": "No equipment and vegetarian, please.", "reply": "How much time do you have?"}],
+        })
+        answer = asyncio.run(run_chat("demo", request, "gemini-3.5-flash-lite"))
+    assert answer.model_dump() == {
+        "reply": "Try chair squats and a lentil bowl.",
+        "specialists": ["workout_coach", "nutrition_coach"],
+    }
+    assert "No equipment and vegetarian, please." in seen
+    assert "How much time do you have?" in seen
 
 
 def test_rejects_non_image():

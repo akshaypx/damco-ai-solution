@@ -2,6 +2,10 @@
 
 A signed-in user can log meals and workouts and ask for practical fitness and nutrition guidance in one thread. The existing daily meal screen remains available.
 
+## First demo slice
+
+Use the existing environment-configured account. The signed-in user lands on a blank chat and can switch to Meals. The Conversations list shows saved chats by most recent activity, with titles taken from their first messages. A chat appears in the list after its first successful turn. Existing saved turns appear together as one conversation. The ADK root consults the workout and nutrition specialists for a combined question and returns one reply. Each reply shows completed specialist calls inline. PostgreSQL stores completed turns under the account and conversation. Opening a saved chat restores its latest 100 exchanges. Follow-ups use up to six exchanges from that chat. A repeated turn ID returns the existing reply.
+
 ## Specialist responsibilities
 
 | Specialist | Week one behavior |
@@ -9,7 +13,7 @@ A signed-in user can log meals and workouts and ask for practical fitness and nu
 | Calorie tracker | Analyze meal photos, save estimates on request, and summarize calorie and macro totals for a specified day using the existing meal log. |
 | Workout tracker | Log an explicitly requested workout with date, activity, and details the user supplied. List recent workouts. |
 | Workout recommender | Suggest a routine based on stated goals, experience, available equipment, and relevant logged workouts. |
-| Diet nutritionist | Offer general meal ideas using stated preferences, restrictions, and available meal totals. |
+| Diet nutritionist | Offer general meal ideas using stated preferences and restrictions. Read calorie and macro totals for the authenticated user's requested day. |
 | Muscle recovery recommender | Offer general recovery guidance using recent activity and self-reported soreness. Redirect injury or clinical concerns to appropriate care. |
 | Supplement recommender | Explain evidence, limitations, and common cautions from reviewed sources. Redirect medication interactions, individualized dosing, and treatment questions to a qualified professional. |
 
