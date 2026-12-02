@@ -226,6 +226,21 @@ async def conversations(user: str = Depends(current_user)):
         raise HTTPException(503, "Saved conversations are temporarily unavailable. Try again.") from None
 
 
+@app.delete("/api/conversations", status_code=204)
+async def clear_conversations(user: str = Depends(current_user)):
+    try:
+        async with await db() as connection, connection.transaction():
+            lock = await connection.execute(
+                "select pg_try_advisory_xact_lock(hashtextextended(%s, 0)) as acquired",
+                ("fitness_chat:" + user,),
+            )
+            if not (await lock.fetchone())["acquired"]:
+                raise HTTPException(409, "A reply is already in progress. Try again shortly.")
+            await connection.execute("delete from fitness_chat_turns where user_id = %s", (user,))
+    except (psycopg.Error, KeyError):
+        raise HTTPException(503, "Couldn’t clear saved conversations. Try again.") from None
+
+
 SAVE_REQUEST = re.compile(
     r"(?:please\s+)?(?:save|log)\s+(?:it|this|(?:this|the) meal|(?:this|the) estimate)"
     r"(?:\s+(?:for|on)\s+(today|yesterday|\d{4}-\d{2}-\d{2}))?[.!]?",

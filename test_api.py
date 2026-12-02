@@ -191,3 +191,16 @@ def test_chat_photo_estimates_without_saving_a_meal():
     assert response.json()["meal_estimate"]["calories"] == 95
     assert response.json()["specialists"] == ["calorie_tracker"]
     insert.assert_not_awaited()
+
+
+def test_clear_conversations_only_deletes_signed_in_users_chat_turns():
+    connection = MagicMock()
+    connection.__aenter__.return_value = connection
+    lock = MagicMock(fetchone=AsyncMock(return_value={"acquired": True}))
+    connection.execute = AsyncMock(side_effect=[lock, None])
+    with patch("api.index.db", AsyncMock(return_value=connection)) as db:
+        assert c.delete("/api/conversations").status_code == 401
+        db.assert_not_awaited()
+        response = c.delete("/api/conversations", headers=AUTH)
+    assert response.status_code == 204 and response.content == b""
+    connection.execute.assert_awaited_with("delete from fitness_chat_turns where user_id = %s", ("demo",))

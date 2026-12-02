@@ -376,3 +376,16 @@ h1, h2, h3, p, dl, dd { margin: 0 }
 .meal-save input { min-height: 44px; padding: 6px 8px; border: 1px solid var(--rule); border-radius: 8px; font-size: 16px; }
 .meal-save .primary { min-height: 44px; padding: 8px 12px; }
 .meal-logged { margin-top: 12px; color: var(--chat-accent); font-weight: 700; }
+
+.chat-photo {
+  display: block;
+  width: min(220px, 100%);
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 10px;
+  margin-bottom: 6px;
+}
+.chat-form textarea:focus { outline: none; border-color: var(--chat-accent); }
+.clear-conversations { padding: 12px; border: 1px solid var(--rule); border-radius: 10px; background: var(--paper); }
+.clear-conversations button + button { margin-inline-start: 16px; }
+.clear-chats { color: var(--err); }

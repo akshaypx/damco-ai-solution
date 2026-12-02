@@ -264,10 +264,12 @@ function ReplyText({ reply }) {
   )
 }
 
-function SavedConversations({ token, onLogout, onSelect }) {
+function SavedConversations({ token, onLogout, onSelect, onClear, clearing }) {
   const [items, setItems] = useState(null)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearError, setClearError] = useState('')
 
   useEffect(() => {
     const controller = new AbortController()
@@ -282,17 +284,38 @@ function SavedConversations({ token, onLogout, onSelect }) {
     return () => controller.abort()
   }, [token, onLogout, retry])
 
+  async function clear() {
+    setClearError('')
+    try {
+      await onClear()
+      setItems([])
+      setConfirmClear(false)
+    } catch (err) {
+      setClearError(err.message)
+    }
+  }
+
   return (
     <section className="chat-thread" aria-labelledby="saved-conversations">
       <h2 id="saved-conversations">Saved conversations</h2>
       {error ? (
         <div><p className="err" role="alert">{error}</p><button className="link" onClick={() => setRetry((count) => count + 1)}>Retry</button></div>
       ) : !items ? <p role="status">Loading conversations…</p> : !items.length ? <p>No saved conversations yet.</p> : (
-        <ul className="conversation-list">
-          {items.map(({ id, title }) => (
-            <li key={id}><button onClick={() => onSelect(id)}>{title}<span aria-hidden="true">›</span></button></li>
-          ))}
-        </ul>
+        <>
+          <ul className="conversation-list">
+            {items.map(({ id, title }) => (
+              <li key={id}><button disabled={clearing} onClick={() => onSelect(id)}>{title}<span aria-hidden="true">›</span></button></li>
+            ))}
+          </ul>
+          {confirmClear ? (
+            <div className="clear-conversations">
+              <p>Delete all saved chats? Meals you already logged will stay in Meals.</p>
+              {clearError && <p className="err" role="alert">{clearError}</p>}
+              <button className="link" disabled={clearing} onClick={() => { setConfirmClear(false); setClearError('') }}>Cancel</button>
+              <button className="link clear-chats" disabled={clearing} onClick={clear}>{clearing ? 'Clearing…' : 'Delete all chats'}</button>
+            </div>
+          ) : <button className="link clear-chats" onClick={() => setConfirmClear(true)}>Clear all chats</button>}
+        </>
       )}
     </section>
   )
@@ -317,8 +340,10 @@ function Chat({ token, onLogout, hidden }) {
   const [history, setHistory] = useState([])
   const [draft, setDraft] = useState('')
   const [pending, setPending] = useState('')
+  const [pendingPhoto, setPendingPhoto] = useState(null)
   const [attachment, setAttachment] = useState(null)
   const [savingMeal, setSavingMeal] = useState(false)
+  const [clearingChats, setClearingChats] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
@@ -327,6 +352,15 @@ function Chat({ token, onLogout, hidden }) {
   const photoInput = useRef(null)
   const retry = useRef(null)
   const activeConversation = useRef(null)
+  const photoPreviews = useRef(new Map())
+
+  useEffect(() => {
+    const previews = photoPreviews.current
+    return () => {
+      previews.forEach((url) => URL.revokeObjectURL(url))
+      previews.clear()
+    }
+  }, [])
 
   useEffect(() => {
     if (!selected) return
@@ -370,6 +404,11 @@ function Chat({ token, onLogout, hidden }) {
     const id = previousAttempt?.message === message && previousAttempt.photo === photo ? previousAttempt.id : crypto.randomUUID()
     const conversationId = activeConversation.current ?? retry.current?.conversationId ?? crypto.randomUUID()
     retry.current = { message, id, conversationId, photo }
+    if (photo) {
+      const preview = URL.createObjectURL(photo)
+      photoPreviews.current.set(id, preview)
+      setPendingPhoto(preview)
+    }
     setPending(message)
     if (!photo) setDraft('')
     setError('')
@@ -401,11 +440,16 @@ function Chat({ token, onLogout, hidden }) {
       ])
       retry.current = null
     } catch (err) {
+      if (photo) {
+        URL.revokeObjectURL(photoPreviews.current.get(id))
+        photoPreviews.current.delete(id)
+      }
       if (err.status === 401) onLogout()
       setError(err.message)
       if (!photo) setDraft(message)
     } finally {
       setPending('')
+      setPendingPhoto(null)
     }
   }
 
@@ -429,7 +473,23 @@ function Chat({ token, onLogout, hidden }) {
     }
   }
 
-  const busy = Boolean(pending) || savingMeal
+  async function clearChats() {
+    setClearingChats(true)
+    try {
+      await api('/conversations', { token, method: 'DELETE' })
+      photoPreviews.current.forEach((url) => URL.revokeObjectURL(url))
+      photoPreviews.current.clear()
+      openConversation()
+      setShowSaved(true)
+    } catch (err) {
+      if (err.status === 401) onLogout()
+      throw err
+    } finally {
+      setClearingChats(false)
+    }
+  }
+
+  const busy = Boolean(pending) || savingMeal || clearingChats
 
   return (
     <main className="chat" hidden={hidden}>
@@ -437,7 +497,7 @@ function Chat({ token, onLogout, hidden }) {
         <button onClick={() => openConversation()} disabled={busy}>＋ New chat</button>
         <button onClick={() => setShowSaved((shown) => !shown)} aria-pressed={showSaved} disabled={busy}>Conversations</button>
       </div>
-      {showSaved ? <SavedConversations token={token} onLogout={onLogout} onSelect={openConversation} /> : <>
+      {showSaved ? <SavedConversations token={token} onLogout={onLogout} onSelect={openConversation} onClear={clearChats} clearing={clearingChats} /> : <>
         <section ref={thread} className="chat-thread" aria-label="Conversation" role="log" tabIndex={0}>
           {loading && <p role="status">Loading conversation…</p>}
           {historyError && (
@@ -454,7 +514,10 @@ function Chat({ token, onLogout, hidden }) {
           )}
           {history.map((turn) => (
             <div className="chat-turn" key={turn.id}>
-              <p className="chat-user">{turn.message}</p>
+              <div className="chat-user">
+                {photoPreviews.current.has(turn.id) && <img className="chat-photo" src={photoPreviews.current.get(turn.id)} alt="Uploaded meal" />}
+                {turn.message}
+              </div>
               <div className="chat-reply">
                 <AgentActivity specialists={turn.specialists} />
                 <ReplyText reply={turn.reply} />
@@ -462,7 +525,10 @@ function Chat({ token, onLogout, hidden }) {
               </div>
             </div>
           ))}
-          {pending && <div className="chat-turn"><p className="chat-user">{pending}</p><div className="chat-reply"><AgentActivity pending /></div></div>}
+          {pending && <div className="chat-turn"><div className="chat-user">
+            {pendingPhoto && <img className="chat-photo" src={pendingPhoto} alt="Uploading meal" />}
+            {pending}
+          </div><div className="chat-reply"><AgentActivity pending /></div></div>}
         </section>
         <form className="chat-form" onSubmit={(event) => { event.preventDefault(); send(draft, attachment) }}>
           {error && <p className="err" role="alert">{error}</p>}
