@@ -1,0 +1,27 @@
+# One Week Fitness and Nutrition Assistant Plan
+
+Ship a demo-ready chat in the existing React PWA. Keep the daily meal log accessible and connect it to the same conversation as workouts, nutrition, recovery, and supplements. Follow the [constitution](CONSTITUTION.md) and the [MVP specification](specs/fitness-chat-mvp.md).
+
+## Daily delivery plan
+
+| Day | Work | Exit check |
+| --- | --- | --- |
+| 1 | Run the existing API tests and frontend build. Smoke-test login and the meal flow. Pin compatible ADK and Gemini dependencies. Run an authenticated FastAPI chat spike with a root agent, one delegated specialist, and durable PostgreSQL sessions. Measure a real turn on the intended hosting setup. | Two turns share context after a process restart. The hosting target and request budget are recorded. |
+| 2 | Build the mobile chat screen and authenticated session, history, and turn endpoints. Add loading, errors, and retry. Enforce ownership and serialize in-flight turns per session. | A user can start, reload, and continue a conversation. A different identity cannot access it. |
+| 3 | Wire the calorie tracker to existing meal operations. Add the workout log and its typed read/write tools. Exercise date handling, write intent, and idempotency. | Chat can log a meal from a photo and a workout on the intended date. A retry creates one record. The existing meal screen displays the saved meal. |
+| 4 | Add workout and diet nutrition specialists. Give them only the context and read tools they need. Implement root delegation across topics. | One conversation can use recorded activity and meal totals to answer a follow-up with both workout and diet guidance. |
+| 5 | Add recovery and supplement specialists. Use a small reviewed source set for supplement responses and implement wellness scope boundaries. | Both agents respond in the same thread. Clinical and high-risk prompts trigger the expected redirection without writes. |
+| 6 | Run API and integration tests, ADK conversation evaluations, and mobile end-to-end checks. Exercise provider failure, ambiguous requests, retry, and cross-user isolation. | All required acceptance scenarios pass, with results recorded against the spec. |
+| 7 | Deploy the demo build, verify live persistence and the existing meal flow, and rehearse the end-to-end demo. Address release blockers and document setup, rollback, and known limitations. | A signed-in user can complete the demo in one conversation, and the meal tracker works independently. |
+
+## Working agreement
+
+Before each slice, confirm its acceptance scenarios and map them to implementation and verification. Keep each slice runnable through the existing app. Use mocked Gemini and storage boundaries for routine tests and run a small live Gemini evaluation set before the demo.
+
+Start with a complete JSON response per turn and a visible pending state. Defer streaming, long-term profile memory, voice, wearable integrations, and autonomous scheduling. Retain all six specialists and their core scenarios if time tightens. Prioritize fixes that affect the demo and preserve the existing tracker. The previous daily navigation reliability work stays in the backlog unless it blocks a shared meal flow.
+
+## Baseline commands
+
+- Create and activate a Python virtual environment. Run `python -m pip install -r requirements.txt pytest httpx uvicorn python-dotenv` and `python -m pytest -q`.
+- Run `npm ci` and `npm run build`.
+- Create `.env` from `.env.example` with development credentials. Run `npm run api` and `npm run dev` in separate terminals. Sign in, save a meal, reload the selected day, and remove the test meal.
