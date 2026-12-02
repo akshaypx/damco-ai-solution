@@ -220,7 +220,7 @@ const PROMPTS = [
   'Plan a 20-minute workout with no equipment and suggest a vegetarian dinner.',
   'Help me start strength training twice a week with dumbbells.',
 ]
-const COACHES = { workout_coach: 'Workout coach', nutrition_coach: 'Nutrition coach' }
+const COACHES = { workout_coach: 'Workout coach', nutrition_coach: 'Nutrition coach', calorie_tracker: 'Calorie tracker' }
 
 function AgentActivity({ specialists = [], pending = false }) {
   return (
@@ -298,17 +298,33 @@ function SavedConversations({ token, onLogout, onSelect }) {
   )
 }
 
+function MealSave({ turn, busy, onSave }) {
+  const [day, setDay] = useState(() => ymd(new Date()))
+  if (turn.meal_saved_day) {
+    return <p className="meal-logged">Logged in Meals · {parse(turn.meal_saved_day).toLocaleDateString()}</p>
+  }
+  return (
+    <div className="meal-save">
+      <label>Meal date<input type="date" value={day} onChange={(event) => setDay(event.target.value)} disabled={busy} /></label>
+      <button type="button" className="primary" disabled={busy || !day} onClick={() => onSave(turn.id, day)}>Save meal</button>
+    </div>
+  )
+}
+
 function Chat({ token, onLogout, hidden }) {
   const [showSaved, setShowSaved] = useState(false)
   const [selected, setSelected] = useState(null)
   const [history, setHistory] = useState([])
   const [draft, setDraft] = useState('')
   const [pending, setPending] = useState('')
+  const [attachment, setAttachment] = useState(null)
+  const [savingMeal, setSavingMeal] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
   const [reload, setReload] = useState(0)
   const thread = useRef(null)
+  const photoInput = useRef(null)
   const retry = useRef(null)
   const activeConversation = useRef(null)
 
@@ -333,9 +349,10 @@ function Chat({ token, onLogout, hidden }) {
   }, [hidden, history, pending, showSaved])
 
   function openConversation(id = null) {
-    if (pending) return
+    if (pending || savingMeal) return
     setHistory([])
     setDraft('')
+    setAttachment(null)
     setError('')
     setHistoryError('')
     setLoading(Boolean(id))
@@ -346,39 +363,79 @@ function Chat({ token, onLogout, hidden }) {
     setShowSaved(false)
   }
 
-  async function send(message) {
-    message = message.trim()
-    if (!message || pending || loading || historyError) return
-    const id = retry.current?.message === message ? retry.current.id : crypto.randomUUID()
+  async function send(message, photo = null) {
+    message = photo ? 'Meal photo' : message.trim()
+    if (!message || pending || savingMeal || loading || historyError) return
+    const previousAttempt = retry.current
+    const id = previousAttempt?.message === message && previousAttempt.photo === photo ? previousAttempt.id : crypto.randomUUID()
     const conversationId = activeConversation.current ?? retry.current?.conversationId ?? crypto.randomUUID()
-    retry.current = { message, id, conversationId }
+    retry.current = { message, id, conversationId, photo }
     setPending(message)
-    setDraft('')
+    if (!photo) setDraft('')
     setError('')
     try {
-      const result = await api('/chat', {
-        token,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, message, conversation_id: conversationId, local_day: ymd(new Date()) }),
-      })
+      let result
+      if (photo) {
+        const form = new FormData()
+        const image = await shrink(photo)
+        if (!image) throw new Error('Couldn’t prepare this photo. Try another image.')
+        form.append('image', image, 'meal.jpg')
+        form.append('id', id)
+        form.append('conversation_id', conversationId)
+        result = await api('/chat/meal-photo', { token, method: 'POST', body: form })
+        setAttachment(null)
+      } else {
+        result = await api('/chat', {
+          token,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id, message, conversation_id: conversationId, local_day: ymd(new Date()) }),
+        })
+      }
       activeConversation.current = conversationId
-      setHistory((previous) => [...previous.filter((turn) => turn.id !== result.id), result])
+      setHistory((previous) => [
+        ...previous.filter((turn) => turn.id !== result.id).map((turn) =>
+          turn.id === result.saved_estimate_id ? { ...turn, meal_saved_day: result.meal_saved_day } : turn,
+        ),
+        result,
+      ])
       retry.current = null
     } catch (err) {
       if (err.status === 401) onLogout()
       setError(err.message)
-      setDraft(message)
+      if (!photo) setDraft(message)
     } finally {
       setPending('')
     }
   }
 
+  async function savePhoto(id, day) {
+    if (pending || savingMeal) return
+    setSavingMeal(true)
+    setError('')
+    try {
+      const saved = await api(`/chat/meal-photo/${id}/save`, {
+        token,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ day, conversation_id: activeConversation.current }),
+      })
+      setHistory((previous) => previous.map((turn) => turn.id === id ? { ...turn, meal_saved_day: saved.day } : turn))
+    } catch (err) {
+      if (err.status === 401) onLogout()
+      setError(err.message)
+    } finally {
+      setSavingMeal(false)
+    }
+  }
+
+  const busy = Boolean(pending) || savingMeal
+
   return (
     <main className="chat" hidden={hidden}>
       <div className="conversation-actions">
-        <button onClick={() => openConversation()} disabled={Boolean(pending)}>＋ New chat</button>
-        <button onClick={() => setShowSaved((shown) => !shown)} aria-pressed={showSaved} disabled={Boolean(pending)}>Conversations</button>
+        <button onClick={() => openConversation()} disabled={busy}>＋ New chat</button>
+        <button onClick={() => setShowSaved((shown) => !shown)} aria-pressed={showSaved} disabled={busy}>Conversations</button>
       </div>
       {showSaved ? <SavedConversations token={token} onLogout={onLogout} onSelect={openConversation} /> : <>
         <section ref={thread} className="chat-thread" aria-label="Conversation" role="log" tabIndex={0}>
@@ -395,23 +452,40 @@ function Chat({ token, onLogout, hidden }) {
               {PROMPTS.map((prompt) => <button key={prompt} onClick={() => send(prompt)}>{prompt}</button>)}
             </div>
           )}
-          {history.map(({ id, message, reply, specialists }) => (
-            <div className="chat-turn" key={id}>
-              <p className="chat-user">{message}</p>
+          {history.map((turn) => (
+            <div className="chat-turn" key={turn.id}>
+              <p className="chat-user">{turn.message}</p>
               <div className="chat-reply">
-                <AgentActivity specialists={specialists} />
-                <ReplyText reply={reply} />
+                <AgentActivity specialists={turn.specialists} />
+                <ReplyText reply={turn.reply} />
+                {turn.meal_estimate && <MealSave turn={turn} busy={busy} onSave={savePhoto} />}
               </div>
             </div>
           ))}
           {pending && <div className="chat-turn"><p className="chat-user">{pending}</p><div className="chat-reply"><AgentActivity pending /></div></div>}
         </section>
-        <form className="chat-form" onSubmit={(event) => { event.preventDefault(); send(draft) }}>
+        <form className="chat-form" onSubmit={(event) => { event.preventDefault(); send(draft, attachment) }}>
           {error && <p className="err" role="alert">{error}</p>}
+          {attachment && <div className="chat-attachment">
+            <span>{attachment.name}</span>
+            <button type="button" className="link" disabled={busy} onClick={() => setAttachment(null)}>Remove</button>
+          </div>}
           <div>
-            <textarea aria-label="Your message" placeholder="Message the assistant…" rows={1} maxLength={2000} value={draft} disabled={loading || Boolean(historyError)} readOnly={Boolean(pending)}
+            <input ref={photoInput} type="file" accept="image/*" hidden onChange={(event) => {
+              setAttachment(event.target.files[0] ?? null)
+              event.target.value = ''
+            }} />
+            <button type="button" className="attach-meal" aria-label="Attach meal photo" title="Attach meal photo"
+              disabled={busy || loading || Boolean(historyError)} onClick={() => photoInput.current.click()}>＋</button>
+            <textarea aria-label="Your message" placeholder={attachment ? 'Meal photo attached' : 'Message the assistant…'} rows={1} maxLength={2000} value={attachment ? '' : draft} disabled={loading || Boolean(historyError)} readOnly={busy || Boolean(attachment)}
+              enterKeyHint="send"
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return
+                event.preventDefault()
+                if (!event.repeat) event.currentTarget.form.requestSubmit()
+              }}
               onChange={(event) => setDraft(event.target.value)} />
-            <button className="primary" disabled={!draft.trim() || loading || Boolean(pending) || Boolean(historyError)}>Send</button>
+            <button className="primary" disabled={(!attachment && !draft.trim()) || loading || busy || Boolean(historyError)}>Send</button>
           </div>
         </form>
       </>}

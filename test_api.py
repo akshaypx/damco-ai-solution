@@ -171,3 +171,23 @@ def test_no_food_is_not_saved():
     finally:
         p.stop()
     assert r.status_code == 422 and not s.called
+
+
+def test_chat_photo_estimates_without_saving_a_meal():
+    connection = MagicMock()
+    connection.__aenter__.return_value = connection
+    lock = MagicMock(fetchone=AsyncMock(return_value={"acquired": True}))
+    empty = MagicMock(fetchone=AsyncMock(return_value=None))
+    connection.execute = AsyncMock(side_effect=[lock, empty, None])
+    with (
+        patch("api.index.db", AsyncMock(return_value=connection)),
+        patch("api.index.insert_meal", new_callable=AsyncMock) as insert,
+        patch("api.index.estimate_photo", AsyncMock(return_value=APPLE)),
+    ):
+        response = c.post("/api/chat/meal-photo", headers=AUTH, files=IMG, data={
+            "id": str(uuid4()), "conversation_id": str(uuid4()),
+        })
+    assert response.status_code == 200
+    assert response.json()["meal_estimate"]["calories"] == 95
+    assert response.json()["specialists"] == ["calorie_tracker"]
+    insert.assert_not_awaited()

@@ -6,6 +6,8 @@ Ship a demo-ready chat in the existing React PWA. Keep the daily meal log access
 
 Start with the account configured by `APP_USER` and `APP_PASSWORD`. Set `AUTH_SECRET`, `GEMINI_API_KEY`, and `DATABASE_URL` in `.env`. Start `npm run api` and `npm run dev` after installing the baseline dependencies. Sign in and select the workout and vegetarian dinner prompt. Read **Agent activity** above the reply to see the completed specialist calls. Reload, reopen the chat from **Conversations**, and ask a follow-up to check persisted context.
 
+In Chat, attach and send a meal photo to get an estimate. Select a date and choose **Save meal**, or immediately reply “Save it for today.” Open **Meals** for that date to verify the entry. The conversation stores the estimate and saved date.
+
 ## Daily delivery plan
 
 | Day | Work | Exit check |

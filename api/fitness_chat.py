@@ -54,6 +54,9 @@ class ChatTurnRequest(BaseModel):
 class ChatTurn(ChatReply):
     id: UUID
     message: Message
+    meal_estimate: dict | None = None
+    meal_saved_day: date | None = None
+    saved_estimate_id: UUID | None = None
 
 
 def content(role: str, text: str) -> types.Content:
@@ -116,7 +119,8 @@ async def run_chat(
         "Ask if missing information changes the advice. "
         "For questions about logged meals, tell the nutrition coach to look up the requested date. "
         "Use the app's local date for relative dates, or ask if absent. Only report logged totals "
-        "confirmed by the nutrition coach. Never claim to update records. Keep guidance general "
+        "confirmed by the nutrition coach. Never claim to update records yourself. To log a photo "
+        "estimate, direct the user to its Save meal button. Keep guidance general "
         "and redirect clinical concerns to professional care. "
         "When available, use get_profile only for questions about saved profile values. "
         f"User's local date from the app: {request.local_day or 'unknown'}."

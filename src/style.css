@@ -355,3 +355,24 @@ h1, h2, h3, p, dl, dd { margin: 0 }
 .profile-fields > div + div { border-top: 1px solid var(--rule); }
 .profile-fields dt { color: var(--muted); font-size: .85rem; }
 .profile-fields dd { margin-top: 3px; font-weight: 700; }
+
+.attach-meal {
+  flex: none;
+  width: 44px;
+  min-height: 48px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: var(--chat-surface);
+  color: var(--chat-accent);
+  font-size: 1.35rem;
+  cursor: pointer;
+}
+.attach-meal:disabled { opacity: .55; cursor: default; }
+.chat-form > .chat-attachment { align-items: center; justify-content: space-between; }
+.chat-attachment span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-attachment button { flex: none; }
+.meal-save { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 14px; }
+.meal-save label { display: grid; gap: 4px; font-weight: 700; font-size: .85rem; }
+.meal-save input { min-height: 44px; padding: 6px 8px; border: 1px solid var(--rule); border-radius: 8px; font-size: 16px; }
+.meal-save .primary { min-height: 44px; padding: 8px 12px; }
+.meal-logged { margin-top: 12px; color: var(--chat-accent); font-weight: 700; }

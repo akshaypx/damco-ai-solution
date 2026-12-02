@@ -1,10 +1,12 @@
+import asyncio
 import base64
 import hashlib
 import hmac
 import logging
 import os
+import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from uuid import UUID
 
 import psycopg
@@ -126,6 +128,9 @@ alter table fitness_chat_turns add column if not exists conversation_id uuid not
   default '00000000-0000-0000-0000-000000000000';
 create index if not exists fitness_chat_conversation_sequence
   on fitness_chat_turns (user_id, conversation_id, sequence desc);
+alter table fitness_chat_turns add column if not exists meal_estimate jsonb;
+alter table fitness_chat_turns add column if not exists meal_saved_day date;
+alter table fitness_chat_turns add column if not exists saved_estimate_id uuid;
 """
 COLS = "id, day, created_at, name, items, calories, protein_g, carbs_g, fat_g, fiber_g, sugar_g, confidence"
 _ready = False
@@ -149,13 +154,17 @@ async def db():
 
 async def save_meal(user: str, day: date, m: Meal) -> dict:
     async with await db() as c:
-        cur = await c.execute(
-            f"insert into meals (user_id, day, name, items, calories, protein_g, carbs_g, fat_g,"
-            f" fiber_g, sugar_g, confidence) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning {COLS}",
-            (user, day, m.name, Jsonb(m.items), m.calories, m.protein_g, m.carbs_g, m.fat_g,
-             m.fiber_g, m.sugar_g, m.confidence),
-        )
-        return await cur.fetchone()
+        return await insert_meal(c, user, day, m)
+
+
+async def insert_meal(connection, user: str, day: date, m: Meal) -> dict:
+    cursor = await connection.execute(
+        f"insert into meals (user_id, day, name, items, calories, protein_g, carbs_g, fat_g,"
+        f" fiber_g, sugar_g, confidence) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) returning {COLS}",
+        (user, day, m.name, Jsonb(m.items), m.calories, m.protein_g, m.carbs_g, m.fat_g,
+         m.fiber_g, m.sugar_g, m.confidence),
+    )
+    return await cursor.fetchone()
 
 
 async def list_meals(user: str, day: date) -> list[dict]:
@@ -177,14 +186,14 @@ async def delete_meal(user: str, id: UUID) -> bool:
 
 async def recent_turns(connection, user: str, conversation: UUID, limit: int):
     cursor = await connection.execute(
-        "select id, message, reply, specialists from fitness_chat_turns "
+        "select id, message, reply, specialists, meal_estimate, meal_saved_day, saved_estimate_id from fitness_chat_turns "
         "where user_id = %s and conversation_id = %s order by sequence desc limit %s",
         (user, conversation, limit),
     )
     return list(reversed(await cursor.fetchall()))
 
 
-@app.get("/api/chat", response_model=list[ChatTurn])
+@app.get("/api/chat", response_model=list[ChatTurn], response_model_exclude_none=True)
 async def chat_history(conversation_id: UUID = LEGACY_CONVERSATION, user: str = Depends(current_user)):
     try:
         async with await db() as connection:
@@ -217,10 +226,52 @@ async def conversations(user: str = Depends(current_user)):
         raise HTTPException(503, "Saved conversations are temporarily unavailable. Try again.") from None
 
 
-@app.post("/api/chat", response_model=ChatTurn)
+SAVE_REQUEST = re.compile(
+    r"(?:please\s+)?(?:save|log)\s+(?:it|this|(?:this|the) meal|(?:this|the) estimate)"
+    r"(?:\s+(?:for|on)\s+(today|yesterday|\d{4}-\d{2}-\d{2}))?[.!]?",
+    re.IGNORECASE,
+)
+
+
+async def save_estimate(connection, user: str, conversation_id: UUID, day: date, estimate_id: UUID | None = None):
+    cursor = await connection.execute(
+        "select id, meal_estimate, meal_saved_day from fitness_chat_turns "
+        "where user_id = %s and conversation_id = %s and meal_estimate is not null "
+        "and id = coalesce(%s, ("
+        "select coalesce(saved_estimate_id, id) from fitness_chat_turns "
+        "where user_id = %s and conversation_id = %s order by sequence desc limit 1"
+        ")) for update",
+        (user, conversation_id, estimate_id, user, conversation_id),
+    )
+    estimate = await cursor.fetchone()
+    if not estimate:
+        raise HTTPException(404, "Use Save meal on the estimate you want to log, or send a meal photo first.")
+    if estimate["meal_saved_day"] is None:
+        await insert_meal(connection, user, day, Meal.model_validate(estimate["meal_estimate"]))
+        await connection.execute(
+            "update fitness_chat_turns set meal_saved_day = %s where user_id = %s and id = %s",
+            (day, user, estimate["id"]),
+        )
+    return estimate["id"], estimate["meal_saved_day"] or day
+
+
+class SavePhotoMeal(BaseModel):
+    conversation_id: UUID
+    day: date
+
+
+@app.post("/api/chat/meal-photo/{estimate_id}/save")
+async def save_photo_meal(estimate_id: UUID, request: SavePhotoMeal, user: str = Depends(current_user)):
+    try:
+        async with await db() as connection, connection.transaction():
+            _, saved_day = await save_estimate(connection, user, request.conversation_id, request.day, estimate_id)
+            return {"day": saved_day}
+    except (psycopg.Error, KeyError):
+        raise HTTPException(503, "Couldn’t save this meal. Try again.") from None
+
+
+@app.post("/api/chat", response_model=ChatTurn, response_model_exclude_none=True)
 async def chat(request: ChatTurnRequest, user: str = Depends(current_user)):
-    if not os.getenv("GEMINI_API_KEY"):
-        raise HTTPException(503, "Chat needs a Gemini API key. Set GEMINI_API_KEY on the server.")
     try:
         async with await db() as connection, connection.transaction():
             lock = await connection.execute(
@@ -230,15 +281,40 @@ async def chat(request: ChatTurnRequest, user: str = Depends(current_user)):
             if not (await lock.fetchone())["acquired"]:
                 raise HTTPException(409, "A reply is already in progress. Try again shortly.")
             cursor = await connection.execute(
-                "select id, message, reply, specialists, conversation_id from fitness_chat_turns "
+                "select id, message, reply, specialists, conversation_id, meal_estimate, meal_saved_day, saved_estimate_id from fitness_chat_turns "
                 "where user_id = %s and id = %s",
                 (user, request.id),
             )
             previous = await cursor.fetchone()
             if previous:
-                if previous["message"] != request.message or previous["conversation_id"] != request.conversation_id:
+                if previous["message"] != request.message or previous["conversation_id"] != request.conversation_id or previous.get("meal_estimate"):
                     raise HTTPException(409, "This message ID is already in use.")
                 return previous
+            match = SAVE_REQUEST.fullmatch(request.message)
+            if match:
+                day_text = (match[1] or "today").lower()
+                day = request.local_day
+                if day_text == "yesterday" and day:
+                    day -= timedelta(days=1)
+                if day_text not in {"today", "yesterday"}:
+                    try:
+                        day = date.fromisoformat(day_text)
+                    except ValueError:
+                        raise HTTPException(422, "Enter a valid date in YYYY-MM-DD format.") from None
+                if day is None:
+                    raise HTTPException(422, "Choose a date for this meal.")
+                estimate_id, saved_day = await save_estimate(connection, user, request.conversation_id, day)
+                reply = f"Your meal is logged in **Meals** for **{saved_day.isoformat()}**."
+                await connection.execute(
+                    "insert into fitness_chat_turns "
+                    "(user_id, id, conversation_id, message, reply, specialists, saved_estimate_id, meal_saved_day) "
+                    "values (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    (user, request.id, request.conversation_id, request.message, reply, [], estimate_id, saved_day),
+                )
+                return ChatTurn(id=request.id, message=request.message, reply=reply, specialists=[],
+                                saved_estimate_id=estimate_id, meal_saved_day=saved_day)
+            if not os.getenv("GEMINI_API_KEY"):
+                raise HTTPException(503, "Chat needs a Gemini API key. Set GEMINI_API_KEY on the server.")
             history = await recent_turns(connection, user, request.conversation_id, 6)
 
             async def get_meal_totals(day: str) -> dict:
@@ -291,27 +367,78 @@ async def remove(id: UUID, user: str = Depends(current_user)):
 
 @app.post("/api/analyze", response_model=SavedMeal)
 async def analyze(image: UploadFile = File(...), day: date = Form(...), user: str = Depends(current_user)):
+    return await save_meal(user, day, await estimate_photo(image))
+
+
+async def estimate_photo(image: UploadFile) -> Meal:
     if not (image.content_type or "").startswith("image/"):
         raise HTTPException(415, "Upload an image")
-    data = await image.read()
+    data = await image.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "Image too large")
     try:
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-        r = await client.aio.models.generate_content(
-            model=MODEL,
-            contents=[types.Part.from_bytes(data=data, mime_type=image.content_type), PROMPT],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=Meal,
-                temperature=0.2,
-            ),
-        )
-    except Exception as e:
-        raise HTTPException(502, f"Gemini error: {e}")
+        async with asyncio.timeout(35):
+            r = await client.aio.models.generate_content(
+                model=MODEL,
+                contents=[types.Part.from_bytes(data=data, mime_type=image.content_type), PROMPT],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=Meal,
+                    temperature=0.2,
+                ),
+            )
+    except TimeoutError:
+        raise HTTPException(504, "Photo analysis took too long. Try again.") from None
+    except Exception:
+        raise HTTPException(502, "Couldn’t analyze the photo. Try again.") from None
     meal = r.parsed
     if meal is None:
         raise HTTPException(502, "Gemini returned no result")
     if meal.calories == 0 and meal.confidence == 0:
         raise HTTPException(422, "No food found in that photo. Try again with the meal in frame.")
-    return await save_meal(user, day, meal)
+    return meal
+
+
+@app.post("/api/chat/meal-photo", response_model=ChatTurn, response_model_exclude_none=True)
+async def chat_meal_photo(
+    image: UploadFile = File(...),
+    id: UUID = Form(...),
+    conversation_id: UUID = Form(...),
+    user: str = Depends(current_user),
+):
+    try:
+        async with await db() as connection, connection.transaction():
+            lock = await connection.execute(
+                "select pg_try_advisory_xact_lock(hashtextextended(%s, 0)) as acquired",
+                ("fitness_chat:" + user,),
+            )
+            if not (await lock.fetchone())["acquired"]:
+                raise HTTPException(409, "A reply is already in progress. Try again shortly.")
+            cursor = await connection.execute(
+                "select id, conversation_id, message, reply, specialists, meal_estimate, meal_saved_day "
+                "from fitness_chat_turns where user_id = %s and id = %s",
+                (user, id),
+            )
+            previous = await cursor.fetchone()
+            if previous:
+                if previous["conversation_id"] != conversation_id or not previous["meal_estimate"]:
+                    raise HTTPException(409, "This message ID is already in use.")
+                return previous
+            meal = await estimate_photo(image)
+            message = "Meal photo"
+            reply = (
+                f"**{meal.name}** — approximately **{meal.calories} kcal**.\n\n"
+                f"- Protein: {meal.protein_g:g} g\n- Carbs: {meal.carbs_g:g} g\n- Fat: {meal.fat_g:g} g"
+            )
+            if meal.confidence < 0.5:
+                reply += "\n\nThis is a rough estimate. Check the portion size."
+            estimate = meal.model_dump()
+            await connection.execute(
+                "insert into fitness_chat_turns (user_id, id, conversation_id, message, reply, specialists, meal_estimate) "
+                "values (%s, %s, %s, %s, %s, %s, %s)",
+                (user, id, conversation_id, message, reply, ["calorie_tracker"], Jsonb(estimate)),
+            )
+            return ChatTurn(id=id, message=message, reply=reply, specialists=["calorie_tracker"], meal_estimate=estimate)
+    except (psycopg.Error, KeyError):
+        raise HTTPException(503, "Couldn’t store this estimate. Try again.") from None
