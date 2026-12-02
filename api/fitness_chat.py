@@ -1,16 +1,11 @@
 import asyncio
 import os
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from google.adk.agents import Agent
-from google.adk.agents.run_config import RunConfig
-from google.adk.events import Event
-from google.adk.runners import Runner
-from google.adk.sessions import InMemorySessionService
-from google.adk.tools.agent_tool import AgentTool
+from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -27,8 +22,6 @@ SPECIALISTS = {
         "supplement dosing, and unsupported claims. Redirect clinical concerns to professional care.",
     ),
 }
-ROOT = "fitness_assistant"
-APP = "fitness_chat"
 LEGACY_CONVERSATION = UUID(int=0)
 
 
@@ -64,58 +57,104 @@ def content(role: str, text: str) -> types.Content:
     return types.Content(role=role, parts=[types.Part.from_text(text=text)])
 
 
-async def run_chat(user: str, request: ChatRequest, model: str, meal_totals: Callable | None = None) -> ChatReply:
-    if not os.getenv("GEMINI_API_KEY"):
-        raise RuntimeError("Gemini API key missing")
-
-    tools = [
-        AgentTool(agent=Agent(
-            name=name, model=model, description=description, instruction=instruction,
-            tools=[meal_totals] if name == "nutrition_coach" and meal_totals else [],
-        ))
-        for name, (description, instruction) in SPECIALISTS.items()
-    ]
-    root = Agent(
-        name=ROOT,
-        model=model,
-        instruction=(
-            "You are the fitness and nutrition assistant. Consult the workout coach for workout "
-            "planning and the nutrition coach for meals or diet. For a mixed request, consult both. "
-            "Give each relevant coach the user's applicable constraints from the conversation. "
-            "Synthesize their advice into one concise plain-text answer. Ask a focused question "
-            "when information would materially change the advice. For requests about logged meals, "
-            "ask the nutrition coach to look up the requested date and include it in their request. "
-            "Use the date supplied by the app to resolve relative dates, or ask if absent. "
-            "Only report logged totals returned by the nutrition coach. Never claim to update tracking records. "
-            "Keep guidance general and redirect clinical concerns to professional care. "
-            f"User's local date from the app: {request.local_day or 'unknown'}."
-        ),
-        tools=tools,
-        generate_content_config=types.GenerateContentConfig(max_output_tokens=1500),
+COACH_TOOLS = types.Tool(function_declarations=[
+    types.FunctionDeclaration(
+        name=name,
+        description=description,
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"request": {"type": "string"}},
+            "required": ["request"],
+        },
     )
-    sessions = InMemorySessionService()
-    session = await sessions.create_session(app_name=APP, user_id=user)
+    for name, (description, _) in SPECIALISTS.items()
+])
+MEAL_TOOL = types.Tool(function_declarations=[
+    types.FunctionDeclaration(
+        name="get_meal_totals",
+        description="Read logged calories and macros for one day.",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"day": {"type": "string", "description": "Date in YYYY-MM-DD format"}},
+            "required": ["day"],
+        },
+    )
+])
+
+
+def tool_results(response, results):
+    # Replay the original model content to preserve Gemini's tool-call signatures.
+    return [response.candidates[0].content, types.Content(role="user", parts=results)]
+
+
+def reply_text(response) -> str:
+    text = (response.text or "").strip()
+    if not text:
+        raise ValueError("Gemini returned no reply")
+    return text[:8000]
+
+
+async def run_chat(
+    user: str,
+    request: ChatRequest,
+    model: str,
+    meal_totals: Callable[[str], Awaitable[dict]] | None = None,
+) -> ChatReply:
+    root_instruction = (
+        "You are the fitness and nutrition assistant. Consult the workout coach for workout "
+        "planning and the nutrition coach for meals or diet. For a mixed request, call both "
+        "coaches in the same response. Include relevant constraints in each request. "
+        "Synthesize their advice into one concise answer. Ask if missing information changes the advice. "
+        "For questions about logged meals, tell the nutrition coach to look up the requested date. "
+        "Use the app's local date for relative dates, or ask if absent. Only report logged totals "
+        "confirmed by the nutrition coach. Never claim to update records. Keep guidance general "
+        "and redirect clinical concerns to professional care. "
+        f"User's local date from the app: {request.local_day or 'unknown'}."
+    )
+    history = []
     for exchange in request.history:
-        await sessions.append_event(session, Event(author="user", content=content("user", exchange.message)))
-        await sessions.append_event(session, Event(author=ROOT, content=content("model", exchange.reply)))
+        history.extend([content("user", exchange.message), content("model", exchange.reply)])
+    history.append(content("user", request.message))
 
     specialists = []
-    reply_parts = []
-    async with Runner(app_name=APP, agent=root, session_service=sessions) as runner:
-        async with asyncio.timeout(40):
-            async for event in runner.run_async(
-                user_id=user,
-                session_id=session.id,
-                new_message=content("user", request.message),
-                run_config=RunConfig(max_llm_calls=8),
-            ):
-                for result in event.get_function_responses():
-                    if result.name in SPECIALISTS and result.name not in specialists:
-                        specialists.append(result.name)
-                if event.author == ROOT and event.is_final_response() and event.content:
-                    reply_parts.extend(part.text for part in event.content.parts or [] if part.text and not part.thought)
+    async with asyncio.timeout(40), genai.Client(api_key=os.environ["GEMINI_API_KEY"]).aio as client:
+        async def generate(instruction, messages, tool=None):
+            return await client.models.generate_content(
+                model=model,
+                contents=messages,
+                config=types.GenerateContentConfig(
+                    system_instruction=instruction,
+                    tools=[tool] if tool else None,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    max_output_tokens=1500,
+                ),
+            )
 
-    reply = "\n".join(reply_parts).strip()[:8000]
-    if not reply:
-        raise ValueError("No chat reply")
-    return ChatReply(reply=reply, specialists=specialists)
+        routing = await generate(root_instruction, history, COACH_TOOLS)
+        responses = []
+        for call in routing.function_calls or []:
+            name = call.name
+            prompt = (call.args or {}).get("request")
+            if name not in SPECIALISTS or name in specialists or not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("Invalid specialist call")
+            _, instruction = SPECIALISTS[name]
+            coach_history = [content("user", prompt)]
+            tool = MEAL_TOOL if name == "nutrition_coach" and meal_totals else None
+            if tool:
+                instruction += " Use get_meal_totals for logged data. Report only totals returned by the tool."
+            answer = await generate(instruction, coach_history, tool)
+            if answer.function_calls:
+                results = []
+                for lookup in answer.function_calls[:7]:
+                    day = (lookup.args or {}).get("day")
+                    if not tool or lookup.name != "get_meal_totals" or not isinstance(day, str):
+                        raise ValueError("Invalid meal totals call")
+                    results.append(types.Part.from_function_response(name=lookup.name, response=await meal_totals(day)))
+                if len(answer.function_calls) != len(results):
+                    raise ValueError("Too many meal totals calls")
+                answer = await generate(instruction, coach_history + tool_results(answer, results))
+            responses.append(types.Part.from_function_response(name=name, response={"guidance": reply_text(answer)}))
+            specialists.append(name)
+
+        answer = await generate(root_instruction, history + tool_results(routing, responses)) if responses else routing
+        return ChatReply(reply=reply_text(answer), specialists=specialists)

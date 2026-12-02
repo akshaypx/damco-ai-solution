@@ -1,6 +1,6 @@
 # Fitness and Nutrition Assistant Constitution
 
-Version 2.0 governs the single chat experience, its Google ADK agents, and the existing meal tracker.
+Version 2.1 governs the single chat experience, its Gemini agents, and the existing meal tracker.
 
 ## 1. Specify observable behavior before implementation
 

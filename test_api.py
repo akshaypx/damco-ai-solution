@@ -11,8 +11,6 @@ os.environ.setdefault("APP_USER", "demo")
 os.environ.setdefault("APP_PASSWORD", "pw")
 
 from fastapi.testclient import TestClient
-from google.adk.models.google_llm import Gemini
-from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
 from api.fitness_chat import LEGACY_CONVERSATION, ChatReply, ChatRequest, content, run_chat
@@ -89,32 +87,41 @@ def test_chat_forwards_history_and_can_retry_after_failure():
     assert user == "demo" and request.model_dump(exclude_none=True) == {"message": payload["message"], "history": history}
 
 
-def test_adk_chat_consults_both_specialists_and_sees_previous_exchange():
+def test_chat_routes_both_coaches_and_reads_meal_totals():
     seen = []
 
-    async def fake_model(self, request, stream=False):
-        parts = [part for item in request.contents for part in item.parts or []]
-        instructions = request.config.system_instruction
+    async def fake_model(*, model, contents, config):
+        parts = [part for item in contents for part in item.parts or []]
+        instructions = config.system_instruction
+        responses = [part.function_response for part in parts if part.function_response]
         if "You are the fitness and nutrition assistant" in instructions:
             seen.extend(part.text for part in parts if part.text)
-            responses = [part.function_response for part in parts if part.function_response]
             if responses:
                 assert {response.name for response in responses} == {"workout_coach", "nutrition_coach"}
-                yield LlmResponse(content=content("model", "Try chair squats and a lentil bowl."))
+                result = content("model", "Try chair squats and a lentil bowl.")
             else:
-                yield LlmResponse(content=types.Content(role="model", parts=[
+                result = types.Content(role="model", parts=[
                     types.Part.from_function_call(name=name, args={"request": "Adapt both ideas."})
                     for name in ("workout_coach", "nutrition_coach")
-                ]))
+                ])
+        elif config.tools:
+            result = types.Content(role="model", parts=[
+                types.Part.from_function_call(name="get_meal_totals", args={"day": "2026-01-01"})
+            ])
         else:
-            yield LlmResponse(content=content("model", "A coach suggestion."))
+            result = content("model", "A coach suggestion.")
+        return types.GenerateContentResponse(candidates=[types.Candidate(content=result)])
 
-    with patch.object(Gemini, "generate_content_async", fake_model):
+    meal_totals = AsyncMock(return_value={"calories": 500})
+    with patch("api.fitness_chat.genai.Client") as client:
+        models = client.return_value.aio.__aenter__.return_value.models
+        models.generate_content = fake_model
         request = ChatRequest.model_validate({
             "message": "Can you make both suggestions simpler?",
             "history": [{"message": "No equipment and vegetarian, please.", "reply": "How much time do you have?"}],
         })
-        answer = asyncio.run(run_chat("demo", request, "gemini-3.5-flash-lite"))
+        answer = asyncio.run(run_chat("demo", request, "gemini-3.5-flash-lite", meal_totals=meal_totals))
+    meal_totals.assert_awaited_once_with("2026-01-01")
     assert answer.model_dump() == {
         "reply": "Try chair squats and a lentil bowl.",
         "specialists": ["workout_coach", "nutrition_coach"],

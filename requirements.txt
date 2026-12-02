@@ -1,5 +1,4 @@
 fastapi
 google-genai==1.75.0
-google-adk==1.26.0
 python-multipart
 psycopg[binary]

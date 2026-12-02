@@ -4,18 +4,18 @@ Ship a demo-ready chat in the existing React PWA. Keep the daily meal log access
 
 ## First demo
 
-Start with the account configured by `APP_USER` and `APP_PASSWORD`. Set `AUTH_SECRET`, `GEMINI_API_KEY`, and `DATABASE_URL` in `.env`. Start `npm run api` and `npm run dev` after installing the baseline dependencies. Sign in and select the workout and vegetarian dinner prompt. Open **Agent activity** on the reply to see the completed specialist calls. Reload and ask a follow-up to check persisted context.
+Start with the account configured by `APP_USER` and `APP_PASSWORD`. Set `AUTH_SECRET`, `GEMINI_API_KEY`, and `DATABASE_URL` in `.env`. Start `npm run api` and `npm run dev` after installing the baseline dependencies. Sign in and select the workout and vegetarian dinner prompt. Read **Agent activity** above the reply to see the completed specialist calls. Reload, reopen the chat from **Conversations**, and ask a follow-up to check persisted context.
 
 ## Daily delivery plan
 
 | Day | Work | Exit check |
 | --- | --- | --- |
-| 1 | Run the existing API tests and frontend build. Smoke-test login and the meal flow. Pin compatible ADK and Gemini dependencies. Run an authenticated FastAPI chat spike with a root agent, one delegated specialist, and durable PostgreSQL sessions. Measure a real turn on the intended hosting setup. | Two turns share context after a process restart. The hosting target and request budget are recorded. |
+| 1 | Run the existing API tests and frontend build. Smoke-test login and the meal flow. Pin the Gemini SDK. Run an authenticated FastAPI chat spike with a root agent, one delegated specialist, and durable PostgreSQL sessions. Measure a real turn on the intended hosting setup. | Two turns share context after a process restart. The hosting target and request budget are recorded. |
 | 2 | Build the mobile chat screen and authenticated session, history, and turn endpoints. Add loading, errors, and retry. Enforce ownership and serialize in-flight turns per session. | A user can start, reload, and continue a conversation. A different identity cannot access it. |
 | 3 | Wire the calorie tracker to existing meal operations. Add the workout log and its typed read/write tools. Exercise date handling, write intent, and idempotency. | Chat can log a meal from a photo and a workout on the intended date. A retry creates one record. The existing meal screen displays the saved meal. |
 | 4 | Add workout and diet nutrition specialists. Give them only the context and read tools they need. Implement root delegation across topics. | One conversation can use recorded activity and meal totals to answer a follow-up with both workout and diet guidance. |
 | 5 | Add recovery and supplement specialists. Use a small reviewed source set for supplement responses and implement wellness scope boundaries. | Both agents respond in the same thread. Clinical and high-risk prompts trigger the expected redirection without writes. |
-| 6 | Run API and integration tests, ADK conversation evaluations, and mobile end-to-end checks. Exercise provider failure, ambiguous requests, retry, and cross-user isolation. | All required acceptance scenarios pass, with results recorded against the spec. |
+| 6 | Run API and integration tests, Gemini conversation evaluations, and mobile end-to-end checks. Exercise provider failure, ambiguous requests, retry, and cross-user isolation. | All required acceptance scenarios pass, with results recorded against the spec. |
 | 7 | Deploy the demo build, verify live persistence and the existing meal flow, and rehearse the end-to-end demo. Address release blockers and document setup, rollback, and known limitations. | A signed-in user can complete the demo in one conversation, and the meal tracker works independently. |
 
 ## Working agreement
