@@ -218,9 +218,15 @@ function Day({ token, onLogout }) {
 
 const PROMPTS = [
   'Plan a 20-minute workout with no equipment and suggest a vegetarian dinner.',
-  'Help me start strength training twice a week with dumbbells.',
+  'What should I train next based on my recent workouts and recovery?',
 ]
-const COACHES = { workout_coach: 'Workout coach', nutrition_coach: 'Nutrition coach', calorie_tracker: 'Calorie tracker' }
+const COACHES = {
+  workout_coach: 'Workout coach',
+  nutrition_coach: 'Nutrition coach',
+  recovery_coach: 'Recovery coach',
+  calorie_tracker: 'Calorie tracker',
+  menu_reader: 'Menu reader',
+}
 
 function AgentActivity({ specialists = [], pending = false }) {
   return (
@@ -334,6 +340,53 @@ function MealSave({ turn, busy, onSave }) {
   )
 }
 
+function ActivitySummary({ entry }) {
+  const title = entry.kind === 'workout' ? entry.activity : 'Recovery check-in'
+  return (
+    <div className="activity-summary">
+      <strong>{title}</strong>
+      <p>{parse(entry.day).toLocaleDateString()}</p>
+      {entry.duration_minutes != null && <p>{entry.duration_minutes} min</p>}
+      {entry.sleep_hours != null && <p>Sleep: {entry.sleep_hours} h</p>}
+      {entry.energy != null && <p>Energy: {entry.energy}/5</p>}
+      {entry.soreness != null && <p>Soreness: {entry.soreness}/5</p>}
+      {entry.notes && <p>{entry.notes}</p>}
+    </div>
+  )
+}
+
+function ActivityLog({ token, onLogout, onChat }) {
+  const [entries, setEntries] = useState(null)
+  const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    setError('')
+    api('/activity', { token, signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setEntries(result) })
+      .catch((err) => {
+        if (controller.signal.aborted) return
+        if (err.status === 401) onLogout()
+        setError(err.message)
+      })
+    return () => controller.abort()
+  }, [token, onLogout, attempt])
+
+  return (
+    <main className="profile-page">
+      <h2>Activity log</h2>
+      {error ? (
+        <div><p className="err" role="alert">{error}</p><button className="link" onClick={() => setAttempt((count) => count + 1)}>Retry</button></div>
+      ) : !entries ? <p role="status">Loading activity…</p> : !entries.length ? (
+        <p>No activity logged yet. In Chat, describe a workout or recovery check-in and confirm the draft.</p>
+      ) : (
+        <ul className="activity-entries">{entries.map((entry) => <li key={entry.id}><ActivitySummary entry={entry} /></li>)}</ul>
+      )}
+      <button className="link" onClick={onChat}>Go to Chat</button>
+    </main>
+  )
+}
+
 function Chat({ token, onLogout, hidden }) {
   const [showSaved, setShowSaved] = useState(false)
   const [selected, setSelected] = useState(null)
@@ -342,6 +395,7 @@ function Chat({ token, onLogout, hidden }) {
   const [pending, setPending] = useState('')
   const [pendingPhoto, setPendingPhoto] = useState(null)
   const [attachment, setAttachment] = useState(null)
+  const [photoIntent, setPhotoIntent] = useState('meal')
   const [savingMeal, setSavingMeal] = useState(false)
   const [clearingChats, setClearingChats] = useState(false)
   const [error, setError] = useState('')
@@ -387,6 +441,7 @@ function Chat({ token, onLogout, hidden }) {
     setHistory([])
     setDraft('')
     setAttachment(null)
+    setPhotoIntent('meal')
     setError('')
     setHistoryError('')
     setLoading(Boolean(id))
@@ -398,7 +453,9 @@ function Chat({ token, onLogout, hidden }) {
   }
 
   async function send(message, photo = null) {
-    message = photo ? 'Meal photo' : message.trim()
+    const intent = photo ? photoIntent : null
+    const preference = intent === 'menu' ? message.trim() : ''
+    message = photo ? (intent === 'menu' ? `Menu photo${preference ? ` · ${preference}` : ''}` : 'Meal photo') : message.trim()
     if (!message || pending || savingMeal || loading || historyError) return
     const previousAttempt = retry.current
     const id = previousAttempt?.message === message && previousAttempt.photo === photo ? previousAttempt.id : crypto.randomUUID()
@@ -416,13 +473,17 @@ function Chat({ token, onLogout, hidden }) {
       let result
       if (photo) {
         const form = new FormData()
-        const image = await shrink(photo)
+        const image = await shrink(photo, intent === 'menu' ? 1800 : 1024)
         if (!image) throw new Error('Couldn’t prepare this photo. Try another image.')
         form.append('image', image, 'meal.jpg')
         form.append('id', id)
         form.append('conversation_id', conversationId)
+        form.append('intent', intent)
+        form.append('preference', preference)
+        form.append('local_day', ymd(new Date()))
         result = await api('/chat/meal-photo', { token, method: 'POST', body: form })
         setAttachment(null)
+        if (intent === 'menu') setDraft('')
       } else {
         result = await api('/chat', {
           token,
@@ -465,6 +526,21 @@ function Chat({ token, onLogout, hidden }) {
         body: JSON.stringify({ day, conversation_id: activeConversation.current }),
       })
       setHistory((previous) => previous.map((turn) => turn.id === id ? { ...turn, meal_saved_day: saved.day } : turn))
+    } catch (err) {
+      if (err.status === 401) onLogout()
+      setError(err.message)
+    } finally {
+      setSavingMeal(false)
+    }
+  }
+
+  async function saveActivity(id) {
+    if (pending || savingMeal) return
+    setSavingMeal(true)
+    setError('')
+    try {
+      await api(`/activity/${id}`, { token, method: 'POST' })
+      setHistory((previous) => previous.map((turn) => turn.id === id ? { ...turn, activity_saved: true } : turn))
     } catch (err) {
       if (err.status === 401) onLogout()
       setError(err.message)
@@ -522,6 +598,16 @@ function Chat({ token, onLogout, hidden }) {
                 <AgentActivity specialists={turn.specialists} />
                 <ReplyText reply={turn.reply} />
                 {turn.meal_estimate && <MealSave turn={turn} busy={busy} onSave={savePhoto} />}
+                {turn.activity_draft && (
+                  <div className="activity-draft">
+                    <ActivitySummary entry={turn.activity_draft} />
+                    {turn.activity_saved ? <p className="meal-logged">Saved in Activity</p> : (
+                      <button className="primary" disabled={busy} onClick={() => saveActivity(turn.id)}>
+                        {turn.activity_draft.kind === 'workout' ? 'Save workout' : 'Save check-in'}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           ))}
@@ -534,6 +620,10 @@ function Chat({ token, onLogout, hidden }) {
           {error && <p className="err" role="alert">{error}</p>}
           {attachment && <div className="chat-attachment">
             <span>{attachment.name}</span>
+            <select aria-label="Photo purpose" value={photoIntent} disabled={busy} onChange={(event) => setPhotoIntent(event.target.value)}>
+              <option value="meal">Meal estimate</option>
+              <option value="menu">Menu shortlist</option>
+            </select>
             <button type="button" className="link" disabled={busy} onClick={() => setAttachment(null)}>Remove</button>
           </div>}
           <div>
@@ -541,9 +631,13 @@ function Chat({ token, onLogout, hidden }) {
               setAttachment(event.target.files[0] ?? null)
               event.target.value = ''
             }} />
-            <button type="button" className="attach-meal" aria-label="Attach meal photo" title="Attach meal photo"
+            <button type="button" className="attach-meal" aria-label="Attach meal or menu photo" title="Attach meal or menu photo"
               disabled={busy || loading || Boolean(historyError)} onClick={() => photoInput.current.click()}>＋</button>
-            <textarea aria-label="Your message" placeholder={attachment ? 'Meal photo attached' : 'Message the assistant…'} rows={1} maxLength={2000} value={attachment ? '' : draft} disabled={loading || Boolean(historyError)} readOnly={busy || Boolean(attachment)}
+            <textarea aria-label="Your message"
+              placeholder={attachment ? (photoIntent === 'menu' ? 'Preferences (optional)…' : 'Meal photo attached') : 'Message the assistant…'}
+              rows={1} maxLength={attachment && photoIntent === 'menu' ? 1000 : 2000}
+              value={attachment && photoIntent === 'meal' ? '' : draft}
+              disabled={loading || Boolean(historyError)} readOnly={busy || Boolean(attachment && photoIntent === 'meal')}
               enterKeyHint="send"
               onKeyDown={(event) => {
                 if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return
@@ -630,7 +724,7 @@ export default function App() {
   return (
     <div className="phone-shell" ref={shell}>
       <header className="chat-header">
-        <div className="chat-brand"><span aria-hidden="true">✦</span><h1>{view === 'meals' ? 'Meal log' : 'Fitness Assistant'}</h1></div>
+        <div className="chat-brand"><span aria-hidden="true">✦</span><h1>{view === 'meals' ? 'Meal log' : view === 'activity' ? 'Activity' : 'Fitness Assistant'}</h1></div>
         <details className="profile-menu">
           <summary aria-label="Account menu"><span className="profile-avatar" aria-hidden="true" /></summary>
           <div className="profile-menu-items">
@@ -644,10 +738,12 @@ export default function App() {
       </header>
       <Chat token={token} onLogout={logout} hidden={view !== 'chat'} />
       {view === 'meals' && <Day token={token} onLogout={logout} />}
+      {view === 'activity' && <ActivityLog token={token} onLogout={logout} onChat={() => setView('chat')} />}
       {view === 'profile' && <Profile token={token} onLogout={logout} />}
       <nav className="app-nav" aria-label="Main navigation">
         <button onClick={() => setView('chat')} aria-current={view === 'chat' ? 'page' : undefined}>Chat</button>
         <button onClick={() => setView('meals')} aria-current={view === 'meals' ? 'page' : undefined}>Meals</button>
+        <button onClick={() => setView('activity')} aria-current={view === 'activity' ? 'page' : undefined}>Activity</button>
       </nav>
     </div>
   )

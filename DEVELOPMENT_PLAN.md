@@ -8,6 +8,8 @@ Start with the account configured by `APP_USER` and `APP_PASSWORD`. Set `AUTH_SE
 
 In Chat, attach and send a meal photo to get an estimate. Select a date and choose **Save meal**, or immediately reply “Save it for today.” Open **Meals** for that date to verify the entry. The conversation stores the estimate and saved date.
 
+Ask Chat to log a completed workout or a recovery check-in, review the draft, and confirm it. Open **Activity** to review saved entries. Ask for workout or recovery advice and check that the coaches use the relevant recent entries. For restaurant suggestions, attach a photo, select **Menu shortlist**, optionally add a preference, and send. Menu suggestions stay in chat without creating meal entries.
+
 ## Daily delivery plan
 
 | Day | Work | Exit check |

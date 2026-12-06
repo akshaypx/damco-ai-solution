@@ -258,7 +258,7 @@ h1, h2, h3, p, dl, dd { margin: 0 }
 }
 .app-nav {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   align-items: center;
   min-height: calc(var(--nav-height) + env(safe-area-inset-bottom));
@@ -389,3 +389,19 @@ h1, h2, h3, p, dl, dd { margin: 0 }
 .clear-conversations { padding: 12px; border: 1px solid var(--rule); border-radius: 10px; background: var(--paper); }
 .clear-conversations button + button { margin-inline-start: 16px; }
 .clear-chats { color: var(--err); }
+
+.chat-attachment select {
+  min-height: 44px;
+  max-width: 46%;
+  font: inherit;
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--paper);
+}
+.activity-entries { list-style: none; padding: 0; display: grid; gap: 10px; }
+.activity-summary { overflow-wrap: anywhere; }
+.activity-summary p { margin-top: 4px; }
+.activity-entries li, .activity-draft { padding: 12px; border-radius: 12px; background: var(--chat-surface); }
+.activity-draft { margin-top: 12px; border: 1px solid var(--rule); }
+.activity-draft button { margin-top: 12px; }

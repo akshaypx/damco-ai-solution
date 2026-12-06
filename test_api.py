@@ -62,7 +62,7 @@ def test_chat_forwards_history_and_can_retry_after_failure():
     payload = {"id": str(uuid4()), "message": "Can you adapt both suggestions?"}
     history = [{"message": "Suggest a workout and dinner", "reply": "Try squats and lentils."}]
     answer = ChatReply(reply="Try chair squats and chickpeas.", specialists=["workout_coach", "nutrition_coach"])
-    stored = {**payload, **answer.model_dump()}
+    stored = {**payload, **answer.model_dump(exclude_none=True)}
     connection = MagicMock()
     connection.__aenter__.return_value = connection
     lock = MagicMock(fetchone=AsyncMock(return_value={"acquired": True}))
@@ -117,7 +117,7 @@ def test_chat_routes_both_coaches_and_reads_meal_totals():
                     types.Part.from_function_call(name=name, args={"request": "Adapt both ideas."})
                     for name in ("workout_coach", "nutrition_coach")
                 ])
-        elif config.tools:
+        elif config.tools and not responses:
             assert "2600" in instructions and "Indian cuisine" in instructions
             assert "weight_kg" not in instructions
             result = types.Content(role="model", parts=[
@@ -139,7 +139,7 @@ def test_chat_routes_both_coaches_and_reads_meal_totals():
             "demo", request, "gemini-3.5-flash-lite", meal_totals=meal_totals, profile=ACCOUNT_PROFILE,
         ))
     meal_totals.assert_awaited_once_with("2026-01-01")
-    assert answer.model_dump() == {
+    assert answer.model_dump(exclude_none=True) == {
         "reply": "Try chair squats and a lentil bowl.",
         "specialists": ["workout_coach", "nutrition_coach"],
     }
@@ -204,3 +204,69 @@ def test_clear_conversations_only_deletes_signed_in_users_chat_turns():
         response = c.delete("/api/conversations", headers=AUTH)
     assert response.status_code == 204 and response.content == b""
     connection.execute.assert_awaited_with("delete from fitness_chat_turns where user_id = %s", ("demo",))
+
+
+def test_menu_photo_returns_shortlist_without_a_meal_estimate():
+    connection = MagicMock()
+    connection.__aenter__.return_value = connection
+    lock = MagicMock(fetchone=AsyncMock(return_value={"acquired": True}))
+    empty = MagicMock(fetchone=AsyncMock(return_value=None))
+    totals = MagicMock(fetchone=AsyncMock(return_value={"calories": 700}))
+    connection.execute = AsyncMock(side_effect=[lock, empty, totals, None])
+    with (
+        patch("api.index.db", AsyncMock(return_value=connection)),
+        patch("api.index.shortlist_menu", AsyncMock(return_value="Try the dal.")) as shortlist,
+        patch("api.index.estimate_photo", new_callable=AsyncMock) as estimate,
+    ):
+        response = c.post("/api/chat/meal-photo", headers=AUTH, files=IMG, data={
+            "id": str(uuid4()), "conversation_id": str(uuid4()), "intent": "menu",
+            "local_day": "2026-12-04", "preference": "Vegetarian",
+        })
+    assert response.status_code == 200
+    assert response.json()["specialists"] == ["menu_reader"]
+    assert "meal_estimate" not in response.json()
+    assert shortlist.await_args.args[1:] == (700, "Vegetarian")
+    estimate.assert_not_awaited()
+
+
+def test_activity_draft_does_not_require_a_second_model_call():
+    draft = {"kind": "recovery", "day": "2026-12-04", "sleep_hours": 6, "soreness": 4}
+    result = types.GenerateContentResponse(candidates=[types.Candidate(
+        content=types.Content(role="model", parts=[types.Part.from_function_call(
+            name="draft_activity", args=draft,
+        )]),
+    )])
+    with patch("api.fitness_chat.genai.Client") as client:
+        model = client.return_value.aio.__aenter__.return_value.models
+        model.generate_content = AsyncMock(return_value=result)
+        recent_activity = AsyncMock()
+        response = asyncio.run(run_chat(
+            "demo", ChatRequest(message="Log a recovery check-in"), "gemini-3.5-flash-lite",
+            recent_activity=recent_activity,
+        ))
+    assert response.activity_draft.sleep_hours == 6
+    assert response.activity_draft.soreness == 4
+    model.generate_content.assert_awaited_once()
+    recent_activity.assert_not_awaited()
+
+
+def test_add_reps_exposes_activity_draft_tool():
+    async def fake_model(*, model, contents, config):
+        assert "draft_activity" in {item.name for item in config.tools[0].function_declarations}
+        return types.GenerateContentResponse(candidates=[types.Candidate(
+            content=types.Content(role="model", parts=[types.Part.from_function_call(
+                name="draft_activity", args={
+                    "kind": "workout", "day": "2026-12-06", "activity": "Pushups", "notes": "5 reps",
+                },
+            )]),
+        )])
+
+    with patch("api.fitness_chat.genai.Client") as client:
+        model = client.return_value.aio.__aenter__.return_value.models
+        model.generate_content = fake_model
+        response = asyncio.run(run_chat(
+            "demo", ChatRequest(message="add 5 pushups", local_day="2026-12-06"), "gemini-3.5-flash-lite",
+            recent_activity=AsyncMock(),
+        ))
+    assert response.activity_draft.activity == "Pushups"
+    assert response.activity_draft.notes == "5 reps"
