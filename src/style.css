@@ -501,3 +501,29 @@ h1, h2, h3, p, dl, dd { margin: 0 }
   font-size: 1.5rem;
 }
 .activity-day .activity-summary p { color: var(--muted); font-size: .88rem; }
+
+.photo-picker { position: relative; flex: none; }
+.photo-picker-options {
+  position: absolute;
+  z-index: 4;
+  inset-inline-start: 0;
+  bottom: calc(100% + 8px);
+  min-width: 150px;
+  padding: 4px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: var(--paper);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .4);
+}
+.photo-picker-options button {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+}
+.photo-picker-options button:hover { background: var(--accent-tint); }

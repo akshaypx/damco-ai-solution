@@ -535,6 +535,45 @@ function NotLogged() {
   return <span className="fitness-missing">Not logged</span>
 }
 
+function PhotoPicker({ disabled, onPhoto }) {
+  const [open, setOpen] = useState(false)
+  const toggle = useRef(null)
+  const camera = useRef(null)
+  const gallery = useRef(null)
+
+  function select(input) {
+    input.current.click()
+    setOpen(false)
+    toggle.current.focus()
+  }
+
+  function onChange(event) {
+    const photo = event.currentTarget.files[0]
+    event.currentTarget.value = ''
+    if (photo) onPhoto(photo)
+  }
+
+  return (
+    <div className="photo-picker" onKeyDown={(event) => {
+      if (event.key === 'Escape' && open) {
+        setOpen(false)
+        toggle.current.focus()
+      }
+    }}>
+      <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={onChange} />
+      <input ref={gallery} type="file" accept="image/*" hidden onChange={onChange} />
+      <button ref={toggle} type="button" className="attach-meal" aria-label="Attach meal or menu photo"
+        aria-expanded={open && !disabled} disabled={disabled} onClick={() => setOpen((shown) => !shown)}>＋</button>
+      {open && !disabled && (
+        <div className="photo-picker-options" role="group" aria-label="Photo source">
+          <button type="button" onClick={() => select(camera)}>Take photo</button>
+          <button type="button" onClick={() => select(gallery)}>Choose photo</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function Chat({ token, onLogout, hidden }) {
   const [showSaved, setShowSaved] = useState(false)
   const [selected, setSelected] = useState(null)
@@ -551,7 +590,6 @@ function Chat({ token, onLogout, hidden }) {
   const [historyError, setHistoryError] = useState('')
   const [reload, setReload] = useState(0)
   const thread = useRef(null)
-  const photoInput = useRef(null)
   const retry = useRef(null)
   const activeConversation = useRef(null)
   const photoPreviews = useRef(new Map())
@@ -775,12 +813,7 @@ function Chat({ token, onLogout, hidden }) {
             <button type="button" className="link" disabled={busy} onClick={() => setAttachment(null)}>Remove</button>
           </div>}
           <div>
-            <input ref={photoInput} type="file" accept="image/*" hidden onChange={(event) => {
-              setAttachment(event.target.files[0] ?? null)
-              event.target.value = ''
-            }} />
-            <button type="button" className="attach-meal" aria-label="Attach meal or menu photo" title="Attach meal or menu photo"
-              disabled={busy || loading || Boolean(historyError)} onClick={() => photoInput.current.click()}>＋</button>
+            <PhotoPicker disabled={busy || loading || Boolean(historyError)} onPhoto={setAttachment} />
             <textarea aria-label="Your message"
               placeholder={attachment ? (photoIntent === 'menu' ? 'Preferences (optional)…' : 'Meal photo attached') : 'Message the assistant…'}
               rows={1} maxLength={attachment && photoIntent === 'menu' ? 1000 : 2000}
