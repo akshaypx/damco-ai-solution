@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from api.activity import ActivityEntry
+from api.fitness_progress import FitnessDay, summarize_week
 from api.fitness_chat import LEGACY_CONVERSATION, ChatRequest, ChatTurn, ChatTurnRequest, run_chat
 from api.profile import ACCOUNT_PROFILE, FitnessProfile
 
@@ -242,6 +243,29 @@ async def activity(user: str = Depends(current_user)):
             return await list_activity(connection, user, 100)
     except (psycopg.Error, KeyError):
         raise HTTPException(503, "Couldn’t load activity. Try again.") from None
+
+
+@app.get("/api/fitness/weekly", response_model=list[FitnessDay])
+async def weekly_fitness(week: date, user: str = Depends(current_user)):
+    start = week - timedelta(days=week.weekday())
+    if start > date.max - timedelta(days=6):
+        raise HTTPException(422, "Choose a week within the supported calendar range.")
+    end = start + timedelta(days=6)
+    try:
+        async with await db() as connection:
+            workouts = await connection.execute(
+                "select day, details from fitness_activity where user_id = %s "
+                "and day between %s and %s and details->>'kind' = 'workout'",
+                (user, start, end),
+            )
+            meals = await connection.execute(
+                "select day, sum(protein_g::double precision) as protein_g from meals "
+                "where user_id = %s and day between %s and %s group by day",
+                (user, start, end),
+            )
+            return summarize_week(start, await workouts.fetchall(), await meals.fetchall())
+    except (psycopg.Error, KeyError):
+        raise HTTPException(503, "Couldn’t load fitness progress. Try again.") from None
 
 
 @app.post("/api/activity/{id}", response_model=ActivityEntry)

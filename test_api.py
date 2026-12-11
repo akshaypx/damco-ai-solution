@@ -270,3 +270,32 @@ def test_add_reps_exposes_activity_draft_tool():
         ))
     assert response.activity_draft.activity == "Pushups"
     assert response.activity_draft.notes == "5 reps"
+
+
+def test_weekly_fitness_scopes_logs_and_distinguishes_missing_values():
+    monday, sunday = date(2026, 12, 7), date(2026, 12, 13)
+    connection = MagicMock()
+    connection.__aenter__.return_value = connection
+    workouts = MagicMock(fetchall=AsyncMock(return_value=[
+        {"day": monday, "details": {"activity": "Morning run", "duration_minutes": 30}},
+        {"day": monday, "details": {"activity": "Walking"}},
+        {"day": monday, "details": {"activity": "Dumbbell press", "duration_minutes": 20}},
+        {"day": sunday, "details": {"activity": "Cycling"}},
+    ]))
+    meals = MagicMock(fetchall=AsyncMock(return_value=[{"day": monday, "protein_g": 0}]))
+    connection.execute = AsyncMock(side_effect=[workouts, meals])
+    with patch("api.index.db", AsyncMock(return_value=connection)) as db:
+        assert c.get("/api/fitness/weekly?week=2026-12-11").status_code == 401
+        db.assert_not_awaited()
+        response = c.get("/api/fitness/weekly?week=2026-12-11", headers=AUTH)
+    assert response.status_code == 200
+    days = response.json()
+    assert len(days) == 7
+    assert days[0] == {
+        "day": "2026-12-07", "workouts": 3, "cardio_sessions": 2,
+        "cardio_minutes": 30, "cardio_without_duration": 1, "protein_g": 0,
+    }
+    assert days[1]["protein_g"] is None and days[1]["workouts"] == 0
+    assert days[-1]["day"] == "2026-12-13" and days[-1]["cardio_minutes"] is None
+    assert days[-1]["cardio_without_duration"] == 1
+    assert all(call.args[1] == ("demo", monday, sunday) for call in connection.execute.await_args_list)

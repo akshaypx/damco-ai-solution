@@ -8,6 +8,7 @@ const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate(
 const parse = (s) => new Date(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10))
 const shift = (s, n) => { const d = parse(s); d.setDate(d.getDate() + n); return ymd(d) }
 const fmt = (n) => Math.round(n).toLocaleString()
+const monday = (d) => shift(ymd(d), -((d.getDay() + 6) % 7))
 
 // Shrink on-device: faster upload, stays under Vercel's 4.5MB body limit.
 async function shrink(file, max = 1024) {
@@ -387,6 +388,102 @@ function ActivityLog({ token, onLogout, onChat }) {
   )
 }
 
+function Fitness({ token, onLogout }) {
+  const currentWeek = monday(new Date())
+  const [week, setWeek] = useState(currentWeek)
+  const [days, setDays] = useState(null)
+  const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    api(`/fitness/weekly?week=${week}`, { token, signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setDays(result) })
+      .catch((err) => {
+        if (controller.signal.aborted) return
+        if (err.status === 401) onLogout()
+        setError(err.message)
+      })
+    return () => controller.abort()
+  }, [token, onLogout, week, attempt])
+
+  function changeWeek(offset) {
+    setDays(null)
+    setError('')
+    setWeek(shift(week, offset))
+  }
+
+  const shortDate = (day) => parse(day).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  const range = `${shortDate(week)} – ${shortDate(shift(week, 6))}, ${parse(shift(week, 6)).getFullYear()}`
+  let summary
+  if (days) {
+    const sum = (key) => days.reduce((total, day) => total + (day[key] ?? 0), 0)
+    const cardio = sum('cardio_sessions')
+    const missing = sum('cardio_without_duration')
+    const cardioDays = days.filter((day) => day.cardio_sessions).length
+    const trainingDays = days.filter((day) => day.workouts).length
+    const proteinDays = days.filter((day) => day.protein_g != null).length
+    summary = [
+      { label: 'Cardio', count: cardioDays, value: cardio > missing ? `${fmt(sum('cardio_minutes'))} min` : '—', detail: cardio ? `${cardio} ${cardio === 1 ? 'session' : 'sessions'}${missing ? ` · ${missing} untimed` : ''}` : 'Not logged' },
+      { label: 'Workouts', count: trainingDays, value: fmt(sum('workouts')), detail: 'Sessions' },
+      { label: 'Protein', count: proteinDays, value: proteinDays ? `${fmt(sum('protein_g') / proteinDays)} g` : '—', detail: proteinDays ? 'Daily average' : 'Not logged' },
+    ]
+  }
+
+  return (
+    <main className="fitness-page" aria-labelledby="fitness-title">
+      <div className="fitness-hero">
+        <h2 id="fitness-title">Weekly progress</h2>
+        <div className="fitness-week">
+          <button type="button" aria-label="Previous week" onClick={() => changeWeek(-7)}>‹</button>
+          <p aria-live="polite">{range}</p>
+          <button type="button" aria-label="Next week" disabled={week >= currentWeek} onClick={() => changeWeek(7)}>›</button>
+        </div>
+      </div>
+      {error ? (
+        <div className="fitness-content">
+          <p role="alert">{error}</p>
+          <button className="link" onClick={() => { setError(''); setAttempt((count) => count + 1) }}>Retry</button>
+        </div>
+      ) : !days ? <p className="fitness-content" role="status">Loading weekly progress…</p> : (
+        <div className="fitness-content">
+          <dl className="fitness-summary">
+            {summary.map(({ label, count, value, detail }) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd className="fitness-ring" style={{ '--ring-progress': `${count / 7}turn` }}>
+                  <span>{count}/7 <small>days</small></span>
+                </dd>
+                <dd className="fitness-metric">{value}<small>{detail}</small></dd>
+              </div>
+            ))}
+          </dl>
+          <table className="fitness-days">
+            <caption>Daily breakdown</caption>
+            <thead><tr><th scope="col">Day</th><th scope="col">Cardio</th><th scope="col">Workouts</th><th scope="col">Protein</th></tr></thead>
+            <tbody>
+              {days.map((day) => (
+                <tr key={day.day}>
+                  <th scope="row">{parse(day.day).toLocaleDateString(undefined, { weekday: 'short' })}</th>
+                  <td>{day.cardio_minutes != null ? `${fmt(day.cardio_minutes)}m${day.cardio_without_duration ? ' + untimed' : ''}`
+                    : day.cardio_sessions ? 'Untimed' : <NotLogged />}</td>
+                  <td>{day.workouts || <NotLogged />}</td>
+                  <td>{day.protein_g != null ? `${fmt(day.protein_g)} g` : <NotLogged />}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="fitness-note">Cardio sessions count toward workouts. Protein averages use days with meals logged.</p>
+        </div>
+      )}
+    </main>
+  )
+}
+
+function NotLogged() {
+  return <span className="fitness-missing">Not logged</span>
+}
+
 function Chat({ token, onLogout, hidden }) {
   const [showSaved, setShowSaved] = useState(false)
   const [selected, setSelected] = useState(null)
@@ -724,7 +821,7 @@ export default function App() {
   return (
     <div className="phone-shell" ref={shell}>
       <header className="chat-header">
-        <div className="chat-brand"><span aria-hidden="true">✦</span><h1>{view === 'meals' ? 'Meal log' : view === 'activity' ? 'Activity' : 'Fitness Assistant'}</h1></div>
+        <div className="chat-brand"><span aria-hidden="true">✦</span><h1>{{ meals: 'Meal log', activity: 'Activity', fitness: 'Fitness' }[view] ?? 'Fitness Assistant'}</h1></div>
         <details className="profile-menu">
           <summary aria-label="Account menu"><span className="profile-avatar" aria-hidden="true" /></summary>
           <div className="profile-menu-items">
@@ -739,11 +836,13 @@ export default function App() {
       <Chat token={token} onLogout={logout} hidden={view !== 'chat'} />
       {view === 'meals' && <Day token={token} onLogout={logout} />}
       {view === 'activity' && <ActivityLog token={token} onLogout={logout} onChat={() => setView('chat')} />}
+      {view === 'fitness' && <Fitness token={token} onLogout={logout} />}
       {view === 'profile' && <Profile token={token} onLogout={logout} />}
       <nav className="app-nav" aria-label="Main navigation">
         <button onClick={() => setView('chat')} aria-current={view === 'chat' ? 'page' : undefined}>Chat</button>
         <button onClick={() => setView('meals')} aria-current={view === 'meals' ? 'page' : undefined}>Meals</button>
         <button onClick={() => setView('activity')} aria-current={view === 'activity' ? 'page' : undefined}>Activity</button>
+        <button onClick={() => setView('fitness')} aria-current={view === 'fitness' ? 'page' : undefined}>Fitness</button>
       </nav>
     </div>
   )
