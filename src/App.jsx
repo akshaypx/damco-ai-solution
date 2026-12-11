@@ -805,7 +805,7 @@ function Chat({ token, onLogout, hidden }) {
         <form className="chat-form" onSubmit={(event) => { event.preventDefault(); send(draft, attachment) }}>
           {error && <p className="err" role="alert">{error}</p>}
           {attachment && <div className="chat-attachment">
-            <span>{attachment.name}</span>
+            <span className="chat-attachment-name" title={attachment.name}>{attachment.name}</span>
             <select aria-label="Photo purpose" value={photoIntent} disabled={busy} onChange={(event) => setPhotoIntent(event.target.value)}>
               <option value="meal">Meal estimate</option>
               <option value="menu">Menu shortlist</option>
