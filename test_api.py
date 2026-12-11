@@ -147,6 +147,48 @@ def test_chat_routes_both_coaches_and_reads_meal_totals():
     assert "How much time do you have?" in seen
 
 
+def test_chat_send_recovers_from_tool_calls_during_text_generation():
+    def model_call(name, args):
+        return types.Content(role="model", parts=[types.Part.from_function_call(name=name, args=args)])
+
+    outputs = [
+        model_call("nutrition_coach", {"request": "Report today's totals."}),
+        model_call("get_meal_totals", {"day": "2026-12-11"}),
+        model_call("get_meal_totals", {"day": "2026-12-11"}),
+        content("model", "The log has 525 calories."),
+        model_call("nutrition_coach", {"request": "Report today's totals."}),
+        content("model", "You logged **525 calories** today."),
+    ]
+    generate = AsyncMock(side_effect=[
+        types.GenerateContentResponse(candidates=[types.Candidate(content=output)]) for output in outputs
+    ])
+    connection = MagicMock()
+    connection.__aenter__.return_value = connection
+    lock = MagicMock(fetchone=AsyncMock(return_value={"acquired": True}))
+    empty = MagicMock(fetchone=AsyncMock(return_value=None))
+    totals = MagicMock(fetchone=AsyncMock(return_value={"calories": 525}))
+    connection.execute = AsyncMock(side_effect=[lock, empty, totals, None])
+    with (
+        patch("api.fitness_chat.genai.Client") as gemini_client,
+        patch("api.index.db", AsyncMock(return_value=connection)),
+        patch("api.index.recent_turns", AsyncMock(return_value=[])),
+    ):
+        gemini_client.return_value.aio.__aenter__.return_value.models.generate_content = generate
+        response = c.post("/api/chat", headers=AUTH, json={
+            "id": str(uuid4()), "message": "How many calories did I log today?", "local_day": "2026-12-11",
+        })
+
+    assert response.status_code == 200
+    assert response.json()["reply"] == "You logged **525 calories** today."
+    assert response.json()["specialists"] == ["nutrition_coach"]
+    assert totals.fetchone.await_count == 1
+    assert generate.await_count == 6
+    for retry in (generate.await_args_list[3], generate.await_args_list[5]):
+        assert retry.kwargs["config"].tools is None
+        assert "525" in retry.kwargs["config"].system_instruction
+        assert all(part.text for message in retry.kwargs["contents"] for part in message.parts)
+
+
 def test_rejects_non_image():
     r = c.post("/api/analyze", data={"day": "2026-01-01"}, files={"image": ("a.txt", b"hi", "text/plain")}, headers=AUTH)
     assert r.status_code == 415
@@ -270,6 +312,40 @@ def test_add_reps_exposes_activity_draft_tool():
         ))
     assert response.activity_draft.activity == "Pushups"
     assert response.activity_draft.notes == "5 reps"
+
+
+def test_bare_rep_count_creates_a_draft_without_calling_gemini():
+    with patch("api.fitness_chat.genai.Client") as model:
+        response = asyncio.run(run_chat(
+            "demo", ChatRequest(message="30 pushups", local_day="2026-12-11"),
+            "gemini-3.5-flash-lite", recent_activity=AsyncMock(),
+        ))
+    model.assert_not_called()
+    assert response.activity_draft.model_dump(exclude_none=True) == {
+        "kind": "workout", "day": date(2026, 12, 11), "activity": "Pushups", "notes": "30 reps",
+    }
+    assert "Save workout" in response.reply
+
+
+def test_weighted_bench_press_shorthand_returns_the_save_card_data():
+    connection = MagicMock()
+    connection.__aenter__.return_value = connection
+    lock = MagicMock(fetchone=AsyncMock(return_value={"acquired": True}))
+    empty = MagicMock(fetchone=AsyncMock(return_value=None))
+    connection.execute = AsyncMock(side_effect=[lock, empty, None])
+    with (
+        patch("api.index.db", AsyncMock(return_value=connection)),
+        patch("api.index.recent_turns", AsyncMock(return_value=[])),
+        patch("api.fitness_chat.genai.Client") as model,
+    ):
+        response = c.post("/api/chat", headers=AUTH, json={
+            "id": str(uuid4()), "message": "20 benchpress 50kg", "local_day": "2026-12-11",
+        })
+    assert response.status_code == 200
+    assert response.json()["activity_draft"] == {
+        "kind": "workout", "day": "2026-12-11", "activity": "Bench press", "notes": "20 reps at 50 kg",
+    }
+    model.assert_not_called()
 
 
 def test_weekly_fitness_scopes_logs_and_distinguishes_missing_values():

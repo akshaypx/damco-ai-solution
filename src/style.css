@@ -477,3 +477,27 @@ h1, h2, h3, p, dl, dd { margin: 0 }
 }
 .fitness-ring span { color: var(--ink); font-size: .9rem; font-weight: 800; line-height: 1.1; }
 .fitness-ring small { display: block; color: var(--muted); font-size: .69rem; font-weight: 400; }
+
+.activity-page-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.activity-page-header .link { flex: none; color: var(--chat-accent); }
+.activity-day { margin-top: 16px; }
+.activity-day h3 { font-size: .9rem; color: var(--chat-accent); }
+.activity-day .activity-entries { margin: 8px 0 0; }
+.activity-day .activity-entries li {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--rule);
+}
+.activity-thumbnail { width: 64px; height: 64px; border-radius: 9px; }
+.activity-library-photo { display: block; object-fit: contain; background: #1d2026; }
+.activity-exercise { background-image: url('/images/activity-exercises.png'); background-size: 300% 300%; }
+.activity-recovery {
+  display: grid;
+  place-items: center;
+  background: var(--accent-tint);
+  color: var(--chat-accent);
+  font-size: 1.5rem;
+}
+.activity-day .activity-summary p { color: var(--muted); font-size: .88rem; }

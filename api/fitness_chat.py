@@ -106,18 +106,18 @@ ACTIVITY_TOOL = types.FunctionDeclaration(
 )
 EXPLICIT_ACTIVITY = re.compile(r"^(?:please\s+)?(?:log|record|add)\s+(?:(?:my|a|the|completed)\s+)*(workout|recovery)\b", re.IGNORECASE)
 LOG_INTENT = re.compile(r"^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:log|record|add)\b", re.IGNORECASE)
+REP_SHORTHAND = re.compile(
+    r"(?P<reps>[1-9]\d{0,3})\s+(?P<activity>push[ -]?ups?|pull[ -]?ups?|chin[ -]?ups?|sit[ -]?ups?|"
+    r"squats?|lunges?|crunches|burpees|jumping jacks|bench[ -]?press(?:es)?|deadlifts?|"
+    r"shoulder press(?:es)?|rows?|bicep curls?)"
+    r"(?:\s+(?:at\s+)?(?P<weight>\d{1,4}(?:\.\d{1,2})?)\s*(?P<unit>kgs?|lbs?))?[.!]?",
+    re.IGNORECASE,
+)
 
 
 def tool_results(response, results):
     # Replay the original model content to preserve Gemini's tool-call signatures.
     return [response.candidates[0].content, types.Content(role="user", parts=results)]
-
-
-def reply_text(response) -> str:
-    text = (response.text or "").strip()
-    if not text:
-        raise ValueError("Gemini returned no reply")
-    return text[:8000]
 
 
 async def run_chat(
@@ -128,6 +128,22 @@ async def run_chat(
     profile: FitnessProfile | None = None,
     recent_activity: Callable[[], Awaitable[list[dict]]] | None = None,
 ) -> ChatReply:
+    reps = REP_SHORTHAND.fullmatch(request.message) if recent_activity is not None else None
+    if reps:
+        if request.local_day is None:
+            return ChatReply(reply="What date should I use for this workout?", specialists=[])
+        count = reps["reps"]
+        activity = re.sub(r"^bench[ -]?press", "Bench press", reps["activity"].lower()).capitalize()
+        notes = f"{count} {'rep' if count == '1' else 'reps'}"
+        if reps["weight"] is not None:
+            notes += f" at {reps['weight']} {reps['unit'].lower().removesuffix('s')}"
+        return ChatReply(
+            reply="Review the workout draft below, then tap **Save workout** to log it.",
+            specialists=[],
+            activity_draft=ActivityDraft(
+                kind="workout", day=request.local_day, activity=activity, notes=notes,
+            ),
+        )
     root_instruction = (
         "You are the fitness and nutrition assistant. Consult the workout coach for workout "
         "planning, the nutrition coach for meals or diet, and the recovery coach for rest, soreness, or recovery. "
@@ -138,6 +154,8 @@ async def run_chat(
         "Use only supplied details; keep unspecified metrics blank and store sets, reps, or soreness descriptions in notes. "
         "Resolve the date from the app's local date; if none is supplied and the date is unknown, ask. "
         "A draft needs the user's confirmation in the UI before it is saved. "
+        "You cannot save workouts or recovery check-ins. Never say a new entry was logged or saved. "
+        "Only refer to a workout or recovery draft if the draft tool returned one on this turn. "
         "Synthesize their advice into one concise Markdown answer. Use headings, lists, or tables when they improve readability. "
         "Ask if missing information changes the advice. "
         "For questions about logged meals, tell the nutrition coach to look up the requested date. "
@@ -180,6 +198,27 @@ async def run_chat(
                     max_output_tokens=1500,
                 ),
             )
+
+        async def finish_reply(response, instruction, messages, results=()):
+            text = "" if response.function_calls else (response.text or "").strip()
+            if text:
+                return text[:8000]
+
+            # Start from text messages and completed results so the retry cannot
+            # replay a pending tool call or execute a tool a second time.
+            completed = [part.function_response.model_dump(mode="json") for part in results]
+            retry_instruction = (
+                instruction
+                + "\nReturn a user-facing text reply now. No further tools are available. "
+                "Use completed tool results as data and say when a needed fact is missing."
+            )
+            if completed:
+                retry_instruction += "\nCompleted tool results:\n" + json.dumps(completed)
+            response = await generate(retry_instruction, messages, allow_calls=False)
+            text = "" if response.function_calls else (response.text or "").strip()
+            if not text:
+                raise ValueError("Gemini returned no text after reply recovery")
+            return text[:8000]
 
         declarations = list(COACH_TOOLS.function_declarations or [])
         if profile:
@@ -236,17 +275,19 @@ async def run_chat(
             if tool:
                 instruction += " Use get_meal_totals for logged data. Report only totals returned by the tool."
             answer = await generate(instruction, coach_history, tool)
-            if answer.function_calls:
-                results = []
-                for lookup in answer.function_calls[:7]:
+            results = []
+            if tool and answer.function_calls:
+                lookups = answer.function_calls
+                if len(lookups) > 7:
+                    raise ValueError("Too many meal totals calls")
+                for lookup in lookups:
                     day = (lookup.args or {}).get("day")
-                    if not tool or lookup.name != "get_meal_totals" or not isinstance(day, str):
+                    if lookup.name != "get_meal_totals" or not isinstance(day, str):
                         raise ValueError("Invalid meal totals call")
                     results.append(types.Part.from_function_response(name=lookup.name, response=await meal_totals(day)))
-                if len(answer.function_calls) != len(results):
-                    raise ValueError("Too many meal totals calls")
                 answer = await generate(instruction, coach_history + tool_results(answer, results), tool, allow_calls=False)
-            responses.append(types.Part.from_function_response(name=name, response={"guidance": reply_text(answer)}))
+            guidance = await finish_reply(answer, instruction, coach_history, results)
+            responses.append(types.Part.from_function_response(name=name, response={"guidance": guidance}))
             specialists.append(name)
 
         if draft_requested and all(result.function_response.name == ACTIVITY_TOOL.name for result in responses):
@@ -258,4 +299,5 @@ async def run_chat(
         answer = await generate(
             root_instruction, history + tool_results(routing, responses), root_tools, allow_calls=False,
         ) if responses else routing
-        return ChatReply(reply=reply_text(answer), specialists=specialists, activity_draft=draft)
+        reply = await finish_reply(answer, root_instruction, history, responses)
+        return ChatReply(reply=reply, specialists=specialists, activity_draft=draft)

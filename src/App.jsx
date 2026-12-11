@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import exerciseImages from './exerciseImages.json'
 
 // ---------- helpers ----------
 const pad = (n) => String(n).padStart(2, '0')
@@ -341,12 +342,12 @@ function MealSave({ turn, busy, onSave }) {
   )
 }
 
-function ActivitySummary({ entry }) {
+function ActivitySummary({ entry, showDate = true }) {
   const title = entry.kind === 'workout' ? entry.activity : 'Recovery check-in'
   return (
     <div className="activity-summary">
       <strong>{title}</strong>
-      <p>{parse(entry.day).toLocaleDateString()}</p>
+      {showDate && <p>{parse(entry.day).toLocaleDateString()}</p>}
       {entry.duration_minutes != null && <p>{entry.duration_minutes} min</p>}
       {entry.sleep_hours != null && <p>Sleep: {entry.sleep_hours} h</p>}
       {entry.energy != null && <p>Energy: {entry.energy}/5</p>}
@@ -354,6 +355,32 @@ function ActivitySummary({ entry }) {
       {entry.notes && <p>{entry.notes}</p>}
     </div>
   )
+}
+
+const EXERCISE_ART = [
+  [/\bbench[ -]?press(?:es)?\b/i, '0% 0%'],
+  [/\bpush[ -]?ups?\b/i, '50% 0%'],
+  [/\bsquats?\b/i, '100% 0%'],
+  [/\b(?:run(?:s|ning)?|jog(?:ging)?|treadmill)\b/i, '0% 50%'],
+  [/\b(?:cycl(?:e|ing)|bik(?:e|ing))\b/i, '50% 50%'],
+  [/\b(?:pull|chin)[ -]?ups?\b/i, '100% 50%'],
+  [/\bdead[ -]?lifts?\b/i, '0% 100%'],
+  [/\brows?\b/i, '50% 100%'],
+]
+
+function ActivityThumbnail({ entry }) {
+  if (entry.kind === 'recovery') {
+    return <span className="activity-thumbnail activity-recovery" aria-hidden="true">☾</span>
+  }
+  const key = entry.activity.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const aliases = [key, key.replace(/s$/, ''), key.replace(/es$/, '')]
+  const match = aliases.find((alias) => Object.hasOwn(exerciseImages, alias))
+  const exerciseImage = match ? exerciseImages[match] : null
+  if (exerciseImage) {
+    return <img className="activity-thumbnail activity-library-photo" src={`/images/exercises/${exerciseImage}.webp`} alt="" loading="lazy" decoding="async" />
+  }
+  const position = EXERCISE_ART.find(([pattern]) => pattern.test(entry.activity))?.[1] ?? '100% 100%'
+  return <span className="activity-thumbnail activity-exercise" style={{ backgroundPosition: position }} aria-hidden="true" />
 }
 
 function ActivityLog({ token, onLogout, onChat }) {
@@ -373,17 +400,41 @@ function ActivityLog({ token, onLogout, onChat }) {
     return () => controller.abort()
   }, [token, onLogout, attempt])
 
+  const groups = new Map()
+  for (const entry of entries ?? []) {
+    if (!groups.has(entry.day)) groups.set(entry.day, [])
+    groups.get(entry.day).push(entry)
+  }
+
   return (
-    <main className="profile-page">
-      <h2>Activity log</h2>
+    <main className="profile-page activity-page">
+      <header className="activity-page-header">
+        <h2>Activity log</h2>
+        <button className="link" onClick={onChat}>Log in Chat</button>
+      </header>
       {error ? (
         <div><p className="err" role="alert">{error}</p><button className="link" onClick={() => setAttempt((count) => count + 1)}>Retry</button></div>
       ) : !entries ? <p role="status">Loading activity…</p> : !entries.length ? (
         <p>No activity logged yet. In Chat, describe a workout or recovery check-in and confirm the draft.</p>
       ) : (
-        <ul className="activity-entries">{entries.map((entry) => <li key={entry.id}><ActivitySummary entry={entry} /></li>)}</ul>
+        Array.from(groups, ([day, dailyEntries]) => (
+          <section className="activity-day" key={day} aria-labelledby={`activity-${day}`}>
+            <h3 id={`activity-${day}`}>
+              <time dateTime={day}>{parse(day).toLocaleDateString(undefined, {
+                weekday: 'long', month: 'short', day: 'numeric', year: 'numeric',
+              })}</time>
+            </h3>
+            <ul className="activity-entries">
+              {dailyEntries.map((entry) => (
+                <li key={entry.id}>
+                  <ActivityThumbnail entry={entry} />
+                  <ActivitySummary entry={entry} showDate={false} />
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))
       )}
-      <button className="link" onClick={onChat}>Go to Chat</button>
     </main>
   )
 }
